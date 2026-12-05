@@ -24,6 +24,20 @@ cdiv = pl.cdiv
 # hardware (v6e-32GB → ~960MB, v7x-96GB → ~2.9GB) instead of a fixed cap.
 _A2A_HBM_FRACTION = 0.03
 
+# Each A2A ring slot holds three DMA semaphores (send, recv, gather-send), and
+# sflag holds 2 KiB at 4 bytes per semaphore, shared with the kernel's ~45
+# fixed semaphores. A ring of every local expert overflows it once a device
+# holds many experts: 256 (one chip, ep=1) needs 3.3K and fails to compile.
+# 64 slots stays well inside and covers the usual ep>=4 layouts in full.
+_MAX_EXPERT_BUFFERS = 64
+
+
+def _expert_buffer_count(local_num_experts: int, scratch_budget: int, bytes_per_slot: int) -> int:
+    """A2A ring depth: every local expert when HBM and sflag allow it (no
+    buffer-reuse barriers), else as many slots as both budgets hold, at least 2."""
+    by_hbm = max(2, scratch_budget // bytes_per_slot)
+    return min(local_num_experts, by_hbm, _MAX_EXPERT_BUFFERS)
+
 
 def _device_hbm_bytes() -> int:
     target = get_compilation_target()
@@ -3442,11 +3456,13 @@ def fused_ep_moe(
 
     # A2A ring buffer depth: use all local experts when feasible (eliminates
     # buffer-reuse barriers), but fall back when prefill tiles make the scratch
-    # too large for HBM.  Each slot costs two scatter buffers of shape
-    # [a2a_max_tokens, hidden_size] in t_dtype.
+    # too large for HBM, or the slots' semaphores too many for sflag.  Each slot
+    # costs two scatter buffers of shape [a2a_max_tokens, hidden_size] in t_dtype.
     a2a_scratch_budget = int(_device_hbm_bytes() * _A2A_HBM_FRACTION)
     bytes_per_slot = 2 * a2a_max_tokens * hidden_size * jnp.dtype(t_dtype).itemsize
-    expert_buffer_count = min(local_num_experts, max(2, a2a_scratch_budget // bytes_per_slot))
+    expert_buffer_count = _expert_buffer_count(
+        local_num_experts, a2a_scratch_budget, bytes_per_slot
+    )
     bd1_per_pack = block_config.bd1 // t_packing
     bd2_per_pack = block_config.bd2 // t_packing
 
