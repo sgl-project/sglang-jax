@@ -566,5 +566,45 @@ class TestQwen3_5Dense(unittest.TestCase):
                 )
 
 
+class TestQwen3_5TruncatedDepth(unittest.TestCase):
+    def test_layer_id_lists_stop_at_num_hidden_layers(self):
+        """--model-layer-nums lowers num_hidden_layers in place; layer_types
+        keeps the full schedule, and the id lists must not."""
+        for is_moe in (True, False):
+            cfg = _make_config(num_layers=8, is_moe=is_moe)
+            cfg.text_config.num_hidden_layers = 5
+            self.assertEqual(cfg.text_config.full_attention_layer_ids, [3])
+            self.assertEqual(cfg.text_config.linear_layer_ids, [0, 1, 2, 4])
+
+    def test_model_layer_nums_truncates_the_layer_id_lists(self):
+        """The real trigger: ModelConfig(model_layer_nums=N) lowers the depth.
+        Before the fix the lists still named layers >= N, and load_weights
+        popped mapping keys the truncated table never built (KeyError on
+        layers.N.linear_attn.in_proj_qkv.weight)."""
+        from sgl_jax.srt.configs.model_config import ModelConfig
+
+        for is_moe, arch in (
+            (True, "Qwen3_5MoeForConditionalGeneration"),
+            (False, "Qwen3_5ForConditionalGeneration"),
+        ):
+            cfg = _make_config(num_layers=8, is_moe=is_moe)
+            cfg.architectures = [arch]
+            tc = ModelConfig("unused", hf_config=cfg, model_layer_nums=5).hf_config.text_config
+            self.assertEqual(tc.num_hidden_layers, 5)
+            self.assertEqual(tc.full_attention_layer_ids, [3])
+            self.assertEqual(tc.linear_layer_ids, [0, 1, 2, 4])
+
+    def test_qwen4_exp_config_lists_stop_at_num_hidden_layers(self):
+        """Qwen4ExpConfig shares the layout and had the same bug."""
+        from sgl_jax.srt.configs.qwen4_exp import Qwen4ExpConfig
+
+        cfg = Qwen4ExpConfig(
+            text_config=dict(num_hidden_layers=8, full_attention_interval=4, num_experts=8)
+        )
+        cfg.text_config.num_hidden_layers = 5
+        self.assertEqual(cfg.text_config.full_attention_layer_ids, [3])
+        self.assertEqual(cfg.text_config.linear_layer_ids, [0, 1, 2, 4])
+
+
 if __name__ == "__main__":
     unittest.main()
