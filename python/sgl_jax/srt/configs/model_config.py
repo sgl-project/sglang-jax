@@ -389,16 +389,22 @@ class ModelConfig:
         Returns:
             Unified QuantizationConfig object or None
         """
-        hf_quant_config = self._get_hf_quant_config()
-        if hf_quant_config is None:
+        # The static INT4 branch below reads the root config only. A packed
+        # checkpoint whose config sits on the text sub-config alone would load
+        # its int32 nibbles as plain weights, so refuse it instead.
+        if self._get_hf_quant_config() is None:
             text_config = get_hf_text_config(self.hf_config)
-            hf_quant_config = getattr(text_config, "quantization_config", None)
-        if isinstance(hf_quant_config, dict) and hf_quant_config.get("format") == "pack-quantized":
-            raise NotImplementedError(
-                "compressed-tensors pack-quantized checkpoints are not supported. "
-                "Use a checkpoint in a supported format; disabling quantization or "
-                "setting dtype=bfloat16 does not unpack packed integer weights."
-            )
+            text_quant_config = getattr(text_config, "quantization_config", None)
+            if (
+                isinstance(text_quant_config, dict)
+                and text_quant_config.get("format") == "pack-quantized"
+            ):
+                raise NotImplementedError(
+                    "compressed-tensors pack-quantized config found only on the text "
+                    "sub-config; it must be on the root config to be loaded. Disabling "
+                    "quantization or setting dtype=bfloat16 does not unpack packed "
+                    "integer weights."
+                )
 
         # 1. If user provided a config path, use it (already loaded in __init__)
         if self.quantization_config is not None:
