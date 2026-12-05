@@ -446,8 +446,12 @@ class WeightLoader:
         value = self.reader.read(self.source, name, read_spec, load_sharding)
         with jax.set_mesh(sharding.mesh):
             value = self.layout.transform_experts(value, spec, param.value)
-            if is_int4_weight and getattr(param.value, "sharding", None) is not None:
-                value = jax.sharding.reshard(value, param.value.sharding)
+            if is_int4_weight:
+                # Packed weights are read in their pre-transpose layout; put the
+                # unpacked [E, k, n] array on the spec's expert sharding, as the
+                # other expert paths are. param.value is only the planned schema
+                # here and carries no expert sharding.
+                value = jax.sharding.reshard(value, sharding)
         if cache_enabled:
             _PD_WEIGHT_CACHE[cache_key] = value
         return (value,)
