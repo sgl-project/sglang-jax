@@ -60,6 +60,7 @@ def _kernel(
     packing: int,
     page_size: int,
     pages_per_seq: int,
+    kv_head: int | None,
 ):
     t = pl.program_id(0)
     heads, head_dim = q_ref.shape[1], q_ref.shape[2]
@@ -78,7 +79,13 @@ def _kernel(
         page = first // page_size
         offset = first - page * page_size
         phys = pt_ref[0, 0, jnp.minimum(page, pages_per_seq - 1)]
-        return cache_hbm.at[pl.ds(phys * page_size + offset, ratio)]
+        rows = pl.ds(phys * page_size + offset, ratio)
+        if kv_head is None:
+            return cache_hbm.at[rows]
+        # One KV head's K and V out of a cache that holds several: its
+        # ``2 // packing`` head-axis entries, a slice of an untiled axis.
+        width = kv_scratch.shape[1]
+        return cache_hbm.at[rows, pl.ds(kv_head * width, width)]
 
     def _copy(unit, slot):
         return pltpu.make_async_copy(
@@ -247,12 +254,14 @@ def sparse_gqa_attention(
         )
     if cache_dim != head_dim:
         raise ValueError(f"cache head_dim {cache_dim} != query head_dim {head_dim}")
-    if head_axis * packing != 2:
+    if (head_axis * packing) % 2 or packing > 2:
         raise ValueError(
-            "this kernel handles one KV head per device (the TP=2 layout), so the "
-            f"cache's two head axes must multiply to 2 (K and V), got "
-            f"{head_axis}*{packing}"
+            "the cache's two head axes must hold K and V for whole KV heads "
+            f"(packing 1 or 2), got {head_axis}*{packing}"
         )
+    n_kv_heads = head_axis * packing // 2
+    if n_heads % n_kv_heads:
+        raise ValueError(f"{n_heads} query heads do not split over {n_kv_heads} KV heads")
     if packing == 2 and head_dim % 128:
         raise ValueError(f"packed cache needs head_dim % 128 == 0, got {head_dim}")
     if block_units < 1:
@@ -267,6 +276,69 @@ def sparse_gqa_attention(
     # for the fp32 contraction rather than silently rounding it away.
     precision = jax.lax.Precision.HIGHEST if cache.dtype == jnp.float32 else None
 
+    if n_kv_heads > 1:
+        # More than one KV head on this device (TP below the KV head count, e.g.
+        # a single chip): one launch per KV head over its query-head group. The
+        # launch reads its head's slice of the pool in place, so nothing is copied.
+        group = n_heads // n_kv_heads
+        return jnp.concatenate(
+            [
+                _launch(
+                    q[:, h * group : (h + 1) * group],
+                    block_ids,
+                    positions,
+                    token_to_req,
+                    page_table,
+                    cache,
+                    sm_scale=sm_scale,
+                    ratio=ratio,
+                    g=g,
+                    cbr=cbr,
+                    precision=precision,
+                    kv_head=h,
+                    interpret=interpret,
+                )
+                for h in range(n_kv_heads)
+            ],
+            axis=1,
+        )
+    return _launch(
+        q,
+        block_ids,
+        positions,
+        token_to_req,
+        page_table,
+        cache,
+        sm_scale=sm_scale,
+        ratio=ratio,
+        g=g,
+        cbr=cbr,
+        precision=precision,
+        kv_head=None,
+        interpret=interpret,
+    )
+
+
+def _launch(
+    q,
+    block_ids,
+    positions,
+    token_to_req,
+    page_table,
+    cache,
+    *,
+    sm_scale,
+    ratio,
+    g,
+    cbr,
+    precision,
+    kv_head,
+    interpret,
+):
+    t_count, n_heads, head_dim = q.shape
+    k_blocks = block_ids.shape[1]
+    num_pages, page_size, head_axis, packing, _ = cache.shape
+    width = head_axis if kv_head is None else 2 // packing
     kernel = pl.pallas_call(
         functools.partial(
             _kernel,
@@ -279,6 +351,7 @@ def sparse_gqa_attention(
             packing=packing,
             page_size=page_size,
             pages_per_seq=page_table.shape[1],
+            kv_head=kv_head,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
@@ -295,7 +368,7 @@ def sparse_gqa_attention(
             ],
             out_specs=pl.BlockSpec((1, n_heads, head_dim), lambda i, *_: (i, 0, 0)),
             scratch_shapes=[
-                pltpu.VMEM((cbr, head_axis, packing, head_dim), cache.dtype),
+                pltpu.VMEM((cbr, width, packing, head_dim), cache.dtype),
                 pltpu.SemaphoreType.DMA((g,)),
             ],
         ),
