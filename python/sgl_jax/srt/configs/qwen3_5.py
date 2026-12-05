@@ -155,16 +155,26 @@ class _Qwen3_5TextConfig(PretrainedConfig):
         return self.num_experts is not None
 
     @property
+    def _active_layer_types(self) -> list:
+        """``layer_types`` up to ``num_hidden_layers``, which ``--model-layer-nums``
+        lowers without touching the list."""
+        return list(self.layer_types)[: self.num_hidden_layers]
+
+    @property
     def full_attention_layer_ids(self) -> list[int]:
         return [
             i
-            for i, t in enumerate(self.layer_types)
+            for i, t in enumerate(self._active_layer_types)
             if str(t).lower() in {"full_attention", "attention"}
         ]
 
     @property
     def linear_layer_ids(self) -> list[int]:
-        return [i for i, t in enumerate(self.layer_types) if str(t).lower() == "linear_attention"]
+        return [
+            i
+            for i, t in enumerate(self._active_layer_types)
+            if str(t).lower() == "linear_attention"
+        ]
 
     @property
     def linear_state_params(self):
