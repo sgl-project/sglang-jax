@@ -767,13 +767,23 @@ class Qwen3_5MoeForConditionalGeneration(nnx.Module, InModelMultimodalContract):
             visual_skip = []
         loader.load(mappings)
         if not loader.dummy_mode:
-            self._log_load_summary(mappings, loader.metadata, visual_skip, mtp_skip)
+            self._log_load_summary(
+                mappings, loader.metadata, visual_skip, mtp_skip, num_layers=num_layers
+            )
 
     @staticmethod
-    def _log_load_summary(mappings, weight_info, visual_skip, mtp_skip):
+    def _log_load_summary(mappings, weight_info, visual_skip, mtp_skip, num_layers=None):
         import re as _re
 
         ckpt = set(weight_info.keys())
+        # --model-layer-nums keeps the first num_layers decoder layers; the
+        # checkpoint's deeper layers are not loaded, so they are not unexpected.
+        truncated = set()
+        if num_layers is not None:
+            for k in ckpt:
+                m = _re.match(r"model\.language_model\.layers\.(\d+)\.", k)
+                if m and int(m.group(1)) >= num_layers:
+                    truncated.add(k)
         consumed = {
             source
             for key, spec in mappings.items()
@@ -782,11 +792,14 @@ class Qwen3_5MoeForConditionalGeneration(nnx.Module, InModelMultimodalContract):
         }
         skip_pats = list(visual_skip) + list(mtp_skip)
         skipped = {k for k in ckpt if any(_re.match(p, k) for p in skip_pats)}
-        unexpected = ckpt - consumed - skipped
+        truncated -= consumed | skipped  # disjoint counts in the summary line
+        unexpected = ckpt - consumed - skipped - truncated
         logger.info(
-            "WeightLoader summary: consumed=%d, skipped=%d, missing=%d, unexpected=%d",
+            "WeightLoader summary: consumed=%d, skipped=%d, truncated=%d, missing=%d, "
+            "unexpected=%d",
             len(consumed),
             len(skipped),
+            len(truncated),
             len(
                 [
                     source

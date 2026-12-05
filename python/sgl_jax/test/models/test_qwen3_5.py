@@ -605,6 +605,28 @@ class TestQwen3_5TruncatedDepth(unittest.TestCase):
         self.assertEqual(cfg.text_config.full_attention_layer_ids, [3])
         self.assertEqual(cfg.text_config.linear_layer_ids, [0, 1, 2, 4])
 
+    def test_load_summary_skips_checkpoint_layers_past_the_kept_depth(self):
+        """With a real checkpoint, --model-layer-nums N built mappings for
+        layers < N only, and the load summary raised on every deeper key
+        ("Unexpected ckpt keys ... layers.N....") after all weights loaded."""
+        from sgl_jax.srt.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
+
+        summary = Qwen3_5MoeForConditionalGeneration._log_load_summary
+        kept = [f"model.language_model.layers.{i}.input_layernorm.weight" for i in range(2)]
+        deeper = [f"model.language_model.layers.{i}.input_layernorm.weight" for i in (2, 10)]
+        mappings = {k: SimpleNamespace(sources=None) for k in kept}
+        ckpt = dict.fromkeys(kept + deeper + ["mtp.fc.weight"])
+
+        with self.assertLogs("sgl_jax.srt.models.qwen3_5", "INFO") as logs:
+            summary(mappings, ckpt, [], [r"^mtp\..+"], num_layers=2)
+        self.assertIn("consumed=2, skipped=1, truncated=2, missing=0, unexpected=0", logs.output[-1])
+        with self.assertRaisesRegex(RuntimeError, "layers.2.input_layernorm"):
+            summary(mappings, ckpt, [], [r"^mtp\..+"])  # old behaviour, full depth
+        # A key inside the kept depth with no mapping is still an error.
+        ckpt["model.language_model.layers.1.unknown.weight"] = None
+        with self.assertRaisesRegex(RuntimeError, "layers.1.unknown"):
+            summary(mappings, ckpt, [], [r"^mtp\..+"], num_layers=2)
+
 
 if __name__ == "__main__":
     unittest.main()
