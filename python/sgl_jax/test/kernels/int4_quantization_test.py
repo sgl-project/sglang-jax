@@ -41,6 +41,29 @@ def test_model_config_pack_quantized_parsing():
     assert quant_cfg.has_moe_quantization() is True
 
 
+def test_pack_quantized_on_text_config_only_is_refused():
+    from types import SimpleNamespace
+
+    packed = {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "config_groups": {
+            "group_0": {
+                "weights": dict(
+                    num_bits=4, type="int", symmetric=True, strategy="group", group_size=128
+                )
+            }
+        },
+    }
+    config = ModelConfig.__new__(ModelConfig)
+    config.quantization_config = None
+    config.hf_config = SimpleNamespace(
+        text_config=SimpleNamespace(num_attention_heads=16, quantization_config=packed)
+    )
+    with pytest.raises(NotImplementedError, match="text sub-config"):
+        config._resolve_quantization_config()
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
