@@ -184,6 +184,18 @@ class ModelConfig:
         # 3. Otherwise -> None
         # After this, quantization_config is always QuantizationConfig or None
         self.quantization_config = self._resolve_quantization_config()
+        # Their MoE block builds EPMoE instead for static INT4 experts, which
+        # FusedEPMoE cannot load; keep the effective backend in step with it.
+        if (
+            self.hf_config.architectures[0] in _FORCED_FUSED_EP_MOE_ARCHS
+            and self.quantization_config is not None
+            and self.quantization_config.is_static_int4_moe()
+        ):
+            logger.info(
+                "%s with static INT4 experts builds EPMoE; resolving effective moe_backend -> epmoe",
+                self.hf_config.architectures[0],
+            )
+            self.moe_backend = MoEBackend.EPMOE
         _assert_moe_data_parallel_supported(
             self.moe_dp_size,
             self.moe_backend,

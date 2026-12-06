@@ -48,7 +48,7 @@ from sgl_jax.srt.layers.linear import (
     stripe_merged_weight,
 )
 from sgl_jax.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
-from sgl_jax.srt.layers.moe import GateLogit, TopK
+from sgl_jax.srt.layers.moe import EPMoE, GateLogit, TopK, create_moe_weights_mapping
 from sgl_jax.srt.layers.radix_attention import RadixAttention
 from sgl_jax.srt.layers.radix_linear_attention import RadixLinearAttention
 from sgl_jax.srt.mem_cache.memory_pool import MemoryPools
@@ -345,6 +345,11 @@ class Qwen3_5GatedDeltaNet(nnx.Module):
 # =============================================================================
 # MoE block — routed FusedEPMoE + sigmoid-gated dense shared expert
 # =============================================================================
+def _is_static_int4_moe(quant_config) -> bool:
+    is_int4 = getattr(quant_config, "is_static_int4_moe", None)
+    return bool(is_int4 and is_int4())
+
+
 class Qwen3_5MoeBlock(nnx.Module):
     def __init__(
         self,
@@ -375,19 +380,37 @@ class Qwen3_5MoeBlock(nnx.Module):
             layer_id=layer_id,
             mesh=mesh,
         )
-        self.experts = FusedEPMoE(
-            hidden_size=hidden,
-            num_experts=self.num_experts,
-            num_experts_per_tok=self.top_k,
-            ep_size=ep_size,
-            mesh=mesh,
-            intermediate_dim=inter,
-            weight_dtype=dtype,
-            dtype=dtype,
-            activation="silu",
-            layer_id=layer_id,
-            renormalize_topk_logits=renorm,
-        )
+        quant_config = getattr(config, "quantization_config", None)
+        if _is_static_int4_moe(quant_config):
+            # Packed INT4 experts (compressed-tensors pack-quantized) load and
+            # run only through EPMoE's GMM path; FusedEPMoE rejects them.
+            self.experts = EPMoE(
+                hidden_size=hidden,
+                num_experts=self.num_experts,
+                num_experts_per_tok=self.top_k,
+                ep_size=ep_size,
+                mesh=mesh,
+                intermediate_dim=inter,
+                weight_dtype=dtype,
+                dtype=dtype,
+                activation="silu",
+                layer_id=layer_id,
+                quantization_config=quant_config,
+            )
+        else:
+            self.experts = FusedEPMoE(
+                hidden_size=hidden,
+                num_experts=self.num_experts,
+                num_experts_per_tok=self.top_k,
+                ep_size=ep_size,
+                mesh=mesh,
+                intermediate_dim=inter,
+                weight_dtype=dtype,
+                dtype=dtype,
+                activation="silu",
+                layer_id=layer_id,
+                renormalize_topk_logits=renorm,
+            )
         # Dense shared expert (always present for 35B-A3B) gated per-token.
         self.shared_experts = Qwen2MoeMLP(
             hidden_size=hidden,
@@ -756,6 +779,8 @@ class Qwen3_5MoeForConditionalGeneration(nnx.Module, InModelMultimodalContract):
         if is_moe:
             for i in range(num_layers):
                 source = f"model.language_model.layers.{i}.mlp.experts.gate_up_proj"
+                if source not in mappings:  # per-expert INT4 experts
+                    continue
                 mappings[source].sources = (source,)
                 mappings[source].host_recipe = self._moe_gate_up
         loader = WeightLoader(self, model_config, self.mesh, dtype=self.dtype)
@@ -832,6 +857,7 @@ def _create_qwen3_5_weight_mappings(hf_config, lm_head: ParallelLMHead | None = 
     value_dim = tc.linear_num_value_heads * tc.linear_value_head_dim
     conv_dim = 2 * key_dim + value_dim
     conv_k = int(tc.linear_conv_kernel_dim)
+    int4_experts = is_moe and _is_static_int4_moe(getattr(hf_config, "quantization_config", None))
 
     mappings: dict[str, WeightSpec] = {}
 
@@ -978,18 +1004,21 @@ def _create_qwen3_5_weight_mappings(hf_config, lm_head: ParallelLMHead | None = 
             sharding=(None, None),
             transpose=True,
         )
-        mappings[f"{src}.mlp.experts.gate_up_proj"] = WeightSpec(
-            target_path=[f"{dst}.mlp.experts.w1", f"{dst}.mlp.experts.w3"],
-            sharding=(("data", "tensor"), None, None),
-            transpose=False,
-        )
-        # HF down_proj [E, hidden, inter] -> w2 [E, inter, hidden] (transpose last 2).
-        mappings[f"{src}.mlp.experts.down_proj"] = WeightSpec(
-            target_path=f"{dst}.mlp.experts.w2",
-            sharding=(("data", "tensor"), None, None),
-            transpose=False,
-            transpose_axes=(0, 2, 1),
-        )
+        if int4_experts:
+            mappings.update(_int4_expert_mappings(src, dst, int(tc.num_experts)))
+        else:
+            mappings[f"{src}.mlp.experts.gate_up_proj"] = WeightSpec(
+                target_path=[f"{dst}.mlp.experts.w1", f"{dst}.mlp.experts.w3"],
+                sharding=(("data", "tensor"), None, None),
+                transpose=False,
+            )
+            # HF down_proj [E, hidden, inter] -> w2 [E, inter, hidden] (transpose last 2).
+            mappings[f"{src}.mlp.experts.down_proj"] = WeightSpec(
+                target_path=f"{dst}.mlp.experts.w2",
+                sharding=(("data", "tensor"), None, None),
+                transpose=False,
+                transpose_axes=(0, 2, 1),
+            )
         mappings[f"{src}.mlp.shared_expert.gate_proj.weight"] = WeightSpec(
             target_path=f"{dst}.mlp.shared_experts.gate_proj.weight",
             sharding=(None, "tensor"),
@@ -1011,7 +1040,50 @@ def _create_qwen3_5_weight_mappings(hf_config, lm_head: ParallelLMHead | None = 
             transpose=True,
         )
 
-    return mappings, _VISUAL_SKIP_PATTERNS, _MTP_SKIP_PATTERNS
+    mtp_skip = list(_MTP_SKIP_PATTERNS)
+    if int4_experts:
+        # compressed-tensors records each packed tensor's unpacked shape; the
+        # model's own parameter shapes already say it.
+        mtp_skip.append(
+            r"^model\.language_model\.layers\.\d+\.mlp\.experts\.\d+\.\w+\.weight_shape$"
+        )
+    return mappings, _VISUAL_SKIP_PATTERNS, mtp_skip
+
+
+def _int4_expert_mappings(src: str, dst: str, num_experts: int) -> dict:
+    """Per-expert packed INT4 experts (compressed-tensors pack-quantized) for EPMoE.
+
+    Such checkpoints store each expert unfused as
+    ``mlp.experts.{e}.{gate,up,down}_proj.weight_packed`` (int32, ``[out, in/8]``)
+    with a ``weight_scale`` of ``[out, in/group]``. The loader stacks the
+    experts, unpacks to int4 on device and transposes to ``[E, in, out]``;
+    the stacked scales ``[E, out, in/group]`` become GMM's
+    ``[E, k_blocks, 1, out]``. Same layout as DeepSeek-V3's INT4 path.
+    """
+    expert_mappings = create_moe_weights_mapping(
+        prefix=src,
+        target_prefix=dst,
+        num_experts=num_experts,
+        expert_type_names=("gate_proj", "up_proj", "down_proj"),
+        moe_backend="epmoe",
+        moe_path="mlp.experts",
+        source_expert_pattern="{i}",
+        weight_suffix="weight_packed",
+    )
+    out = dict(expert_mappings)
+    for spec in expert_mappings.values():
+        target = spec.target_path
+        # GMM shards the output dim of wi_* and the contracting dim of wo.
+        sharding = (
+            ("expert", None, "tensor") if target.endswith(".wo") else ("expert", "tensor", None)
+        )
+        out[f"{target}_scale"] = WeightSpec(
+            target_path=f"{target}_scale",
+            sources=tuple(k.replace(".weight_packed", ".weight_scale") for k in spec.sources),
+            sharding=sharding,
+            transpose=False,
+        )
+    return out
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3_5MoeForConditionalGeneration):

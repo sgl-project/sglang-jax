@@ -224,6 +224,13 @@ class QuantizationConfig:
         """Check if MoE quantization is configured."""
         return self.moe_weight_dtype is not None or self.moe_activation_dtype is not None
 
+    def is_static_int4_moe(self) -> bool:
+        """Whether the routed experts ship as packed 4-bit integers (only EPMoE loads these)."""
+        int4_dtypes = tuple(
+            dt for dt in (DTYPE_MAP.get("int4"), DTYPE_MAP.get("uint4")) if dt is not None
+        )
+        return bool(self.is_static_checkpoint) and self.moe_weight_dtype in int4_dtypes
+
     def has_linear_quantization(self) -> bool:
         """Check if linear layer quantization is configured."""
         return bool(self.linear_rules)
