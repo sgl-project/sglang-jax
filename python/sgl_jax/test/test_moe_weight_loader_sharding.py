@@ -84,3 +84,94 @@ def test_fp8_epmoe_scales_match_shard_map_contract():
     expected = P("expert", None, None, "tensor")
     assert captured_inputs["wi_0_scale"].sharding.spec == expected
     assert captured_inputs["wi_1_scale"].sharding.spec == expected
+
+
+def _pack_int32(q):
+    """compressed-tensors pack_to_int32: signed 4-bit + 8, eight per int32
+    along the input dim, lowest nibble first."""
+    unsigned = (q + 8).astype(np.uint32).reshape(q.shape[0], -1, 8)
+    shifts = np.arange(8, dtype=np.uint32) * 4
+    return (unsigned << shifts).sum(-1, dtype=np.uint32).view(np.int32)
+
+
+def test_static_int4_experts_land_on_the_expert_sharding(tmp_path):
+    """Unpacked INT4 expert stacks must reach EPMoE on its expert mesh: its
+    shard_map takes P("expert", ...) inputs. They used to be resharded to the
+    planned parameter's sharding, which carries none, and landed as
+    P(None, None, None) on the loader's (data, tensor) mesh."""
+    from sgl_jax.srt.configs.quantization_config import QuantizationConfig
+    from sgl_jax.srt.layers.moe import create_moe_weights_mapping
+    from sgl_jax.srt.model_loader.loader import _prepare_static_quantization
+    from sgl_jax.srt.model_loader.weights import WeightLoader
+
+    num_experts, hidden, inter, group = 2, 256, 256, 128
+    mesh = Mesh(
+        np.asarray(jax.devices()[:1], dtype=object).reshape(1, 1),
+        axis_names=("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    quant = QuantizationConfig(
+        is_static_checkpoint=True,
+        linear_rules=[],
+        moe_weight_dtype=jnp.int4,
+        weight_block_size=(group, group),
+    )
+
+    class _Layer(nnx.Module):
+        def __init__(self):
+            self.mlp = EPMoE(
+                hidden_size=hidden,
+                num_experts=num_experts,
+                num_experts_per_tok=1,
+                ep_size=1,
+                mesh=mesh,
+                intermediate_dim=inter,
+                quantization_config=quant,
+            )
+
+    class _Model(nnx.Module):
+        def __init__(self):
+            self.layer = _Layer()
+
+    rng = np.random.default_rng(0)
+    tensors = {}
+    for e in range(num_experts):
+        for proj, (out_dim, in_dim) in (
+            ("gate_proj", (inter, hidden)),
+            ("up_proj", (inter, hidden)),
+            ("down_proj", (hidden, inter)),
+        ):
+            key = f"model.layers.0.mlp.experts.{e}.{proj}"
+            tensors[f"{key}.weight_packed"] = _pack_int32(rng.integers(-8, 8, (out_dim, in_dim)))
+            tensors[f"{key}.weight_scale"] = np.full((out_dim, in_dim // group), 0.01, np.float32)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    mappings = create_moe_weights_mapping(
+        prefix="model.layers.0",
+        target_prefix="layer",
+        num_experts=num_experts,
+        moe_path="mlp",
+        weight_suffix="weight_packed",
+    )
+    for wm in list(mappings.values()):
+        mappings[f"{wm.target_path}_scale"] = WeightSpec(
+            target_path=f"{wm.target_path}_scale",
+            sources=tuple(k.replace(".weight_packed", ".weight_scale") for k in wm.sources),
+            sharding=(
+                ("expert", None, "tensor") if "wo" in wm.target_path else ("expert", "tensor", None)
+            ),
+            transpose=False,
+        )
+
+    stub = SimpleNamespace(
+        quantization_config=quant, hf_config=SimpleNamespace(), model_path=str(tmp_path)
+    )
+    with jax.set_mesh(mesh):
+        model = _prepare_static_quantization(stub, nnx.eval_shape(_Model))
+        WeightLoader(model, stub, mesh).load(mappings)
+
+    for name, spec in (("wi_0", P("expert", None, "tensor")), ("wo", P("expert", "tensor", None))):
+        value = getattr(model.layer.mlp, name)[...]
+        assert value.dtype == jnp.int4
+        assert value.sharding.mesh.axis_names == ("expert", "tensor")
+        assert value.sharding.spec == spec

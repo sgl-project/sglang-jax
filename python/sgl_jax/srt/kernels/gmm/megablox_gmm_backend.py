@@ -74,6 +74,11 @@ def gmm(
         lhs = jax.lax.pad(lhs, jnp.zeros((), dtype=lhs.dtype), ((0, pad_size, 0), (0, 0, 0)))
         group_sizes = group_sizes.at[-1].add(pad_size)
 
+    if interpret and rhs.dtype in (jnp.int4, jnp.uint4):
+        # The v1 kernel has no sub-byte rhs; in interpret mode (CPU tests)
+        # widen it, which is exact. On TPU, gmm_v2 consumes int4 directly.
+        rhs = rhs.astype(lhs.dtype)
+
     lhs_scale = None
     if not use_gmm_v2 and activation_quantized_dtype is not None:
         lhs_q, lhs_scale = quantize_tensor_simple(lhs, activation_quantized_dtype, dim=-1)

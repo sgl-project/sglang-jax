@@ -184,6 +184,18 @@ class ModelConfig:
         # 3. Otherwise -> None
         # After this, quantization_config is always QuantizationConfig or None
         self.quantization_config = self._resolve_quantization_config()
+        # Their MoE block builds EPMoE instead for static INT4 experts, which
+        # FusedEPMoE cannot load; keep the effective backend in step with it.
+        if (
+            self.hf_config.architectures[0] in _FORCED_FUSED_EP_MOE_ARCHS
+            and self.quantization_config is not None
+            and self.quantization_config.is_static_int4_moe()
+        ):
+            logger.info(
+                "%s with static INT4 experts builds EPMoE; resolving effective moe_backend -> epmoe",
+                self.hf_config.architectures[0],
+            )
+            self.moe_backend = MoEBackend.EPMOE
         _assert_moe_data_parallel_supported(
             self.moe_dp_size,
             self.moe_backend,
@@ -389,16 +401,22 @@ class ModelConfig:
         Returns:
             Unified QuantizationConfig object or None
         """
-        hf_quant_config = self._get_hf_quant_config()
-        if hf_quant_config is None:
+        # The static INT4 branch below reads the root config only. A packed
+        # checkpoint whose config sits on the text sub-config alone would load
+        # its int32 nibbles as plain weights, so refuse it instead.
+        if self._get_hf_quant_config() is None:
             text_config = get_hf_text_config(self.hf_config)
-            hf_quant_config = getattr(text_config, "quantization_config", None)
-        if isinstance(hf_quant_config, dict) and hf_quant_config.get("format") == "pack-quantized":
-            raise NotImplementedError(
-                "compressed-tensors pack-quantized checkpoints are not supported. "
-                "Use a checkpoint in a supported format; disabling quantization or "
-                "setting dtype=bfloat16 does not unpack packed integer weights."
-            )
+            text_quant_config = getattr(text_config, "quantization_config", None)
+            if (
+                isinstance(text_quant_config, dict)
+                and text_quant_config.get("format") == "pack-quantized"
+            ):
+                raise NotImplementedError(
+                    "compressed-tensors pack-quantized config found only on the text "
+                    "sub-config; it must be on the root config to be loaded. Disabling "
+                    "quantization or setting dtype=bfloat16 does not unpack packed "
+                    "integer weights."
+                )
 
         # 1. If user provided a config path, use it (already loaded in __init__)
         if self.quantization_config is not None:
