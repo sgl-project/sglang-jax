@@ -312,13 +312,8 @@ class RadixCache(BasePrefixCache):
         kv_indices = self.req_to_token_pool.read(req.req_pool_idx, committed_kv_len)
         kv_indices = kv_indices[kv_indices != 0]
 
-        if self.page_size != 1:
-            page_aligned_len = actual_kv_len // self.page_size * self.page_size
-            page_aligned_kv_indices = kv_indices[:page_aligned_len].copy()
-            self.token_to_kv_pool_allocator.free(kv_indices[page_aligned_len:], dp_rank=dp_rank)
-        else:
-            page_aligned_len = actual_kv_len
-            page_aligned_kv_indices = kv_indices[:page_aligned_len].copy()
+        page_aligned_len = actual_kv_len // self.page_size * self.page_size
+        page_aligned_kv_indices = kv_indices[:page_aligned_len].copy()
 
         page_aligned_token_len = page_aligned_len + 1 if self.is_eagle else page_aligned_len
         # cache_protected_len, not len(prefix_indices): the latter may include
@@ -328,6 +323,10 @@ class RadixCache(BasePrefixCache):
             # In EAGLE chunked prefill case, the prefix_indices included one unmatched token (kv_indices[actual_kv_len:])
             # Here we -1 to make sure the kv of the unmatched token can be freed correctly to avoid memory leak
             old_prefix_len -= 1
+
+        # Free the uncached committed tail, including EAGLE's last unpaired slot.
+        tail_start = max(page_aligned_len, old_prefix_len)
+        self.token_to_kv_pool_allocator.free(kv_indices[tail_start:], dp_rank=dp_rank)
 
         if is_insert:
             # Radix Cache takes over one reference from memory pool
