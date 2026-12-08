@@ -435,23 +435,14 @@ class UnifiedRadixCache(BasePrefixCache):
                     effective_cache_len = min(effective_cache_len, cl)
 
         capped_kv_len = min(actual_kv_len, effective_cache_len)
-        if self.page_size != 1:
-            page_aligned_len = capped_kv_len // self.page_size * self.page_size
-        else:
-            page_aligned_len = capped_kv_len
+        page_aligned_len = capped_kv_len // self.page_size * self.page_size
         page_aligned_kv_indices = kv_indices[:page_aligned_len].copy()
         page_aligned_token_len = page_aligned_len + 1 if self.is_eagle else page_aligned_len
 
-        # Tail free is clamped to old_prefix_len so the tree-protected prefix is
-        # never freed; it stops at actual_kv_len so the EAGLE +1 token stays
-        # request-owned.
+        # Release the uncached committed tail without freeing the tree-protected
+        # prefix. This includes EAGLE's last unpaired slot.
         tail_start = max(page_aligned_len, old_prefix_len)
-        if self.page_size != 1:
-            self.token_to_kv_pool_allocator.free(kv_indices[tail_start:], dp_rank=dp_rank)
-        else:
-            self.token_to_kv_pool_allocator.free(
-                kv_indices[tail_start:actual_kv_len], dp_rank=dp_rank
-            )
+        self.token_to_kv_pool_allocator.free(kv_indices[tail_start:], dp_rank=dp_rank)
 
         insert_result = None
         if is_insert and effective_cache_len > 0:
