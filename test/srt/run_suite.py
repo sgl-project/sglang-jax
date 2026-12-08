@@ -323,6 +323,12 @@ suites = {
         ),
         TestFile("python/sgl_jax/test/constrained/test_grammar_backend.py", 0.1),
         TestFile(
+            "python/sgl_jax/test/managers/test_detokenizer_manager.py",
+            0.1,
+            runner="pytest",
+            env={"JAX_PLATFORMS": "cpu"},
+        ),
+        TestFile(
             "python/sgl_jax/test/test_dp_feature_parity.py",
             0.1,
             runner="pytest",

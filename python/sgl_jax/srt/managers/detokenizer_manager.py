@@ -5,7 +5,7 @@ import logging
 import os
 import signal
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 
 import psutil
 import pybase64
@@ -130,6 +130,36 @@ class DetokenizerManager:
             ]
         return output_routed_experts
 
+    def _grouped_batch_decode(
+        self,
+        ids_list: list[list[int]],
+        skip_list: list[bool],
+        space_list: list[bool],
+    ) -> list[str]:
+        """Batch decode honoring each row's special-token options."""
+        groups: dict[tuple[bool, bool], list[int]] = defaultdict(list)
+        for i, options in enumerate(zip(skip_list, space_list)):
+            groups[options].append(i)
+
+        if len(groups) == 1:
+            ((skip, space),) = groups
+            return self.tokenizer.batch_decode(
+                ids_list,
+                skip_special_tokens=skip,
+                spaces_between_special_tokens=space,
+            )
+
+        texts = [""] * len(ids_list)
+        for (skip, space), indices in groups.items():
+            group_texts = self.tokenizer.batch_decode(
+                [ids_list[i] for i in indices],
+                skip_special_tokens=skip,
+                spaces_between_special_tokens=space,
+            )
+            for i, text in zip(indices, group_texts):
+                texts[i] = text
+        return texts
+
     def handle_batch_token_id_out(self, recv_obj: BatchTokenIDOut):
         bs = len(recv_obj.rids)
 
@@ -216,18 +246,18 @@ class DetokenizerManager:
 
         flattened_surr_ids = flatten_token_ids(surr_ids)
 
-        surr_texts = self.tokenizer.batch_decode(
+        surr_texts = self._grouped_batch_decode(
             flattened_surr_ids,
-            skip_special_tokens=recv_obj.skip_special_tokens[0],
-            spaces_between_special_tokens=recv_obj.spaces_between_special_tokens[0],
+            recv_obj.skip_special_tokens,
+            recv_obj.spaces_between_special_tokens,
         )
 
         flattened_read_ids = flatten_token_ids(read_ids)
 
-        read_texts = self.tokenizer.batch_decode(
+        read_texts = self._grouped_batch_decode(
             flattened_read_ids,
-            skip_special_tokens=recv_obj.skip_special_tokens[0],
-            spaces_between_special_tokens=recv_obj.spaces_between_special_tokens[0],
+            recv_obj.skip_special_tokens,
+            recv_obj.spaces_between_special_tokens,
         )
 
         # Incremental decoding
