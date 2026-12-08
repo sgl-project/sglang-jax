@@ -2146,13 +2146,13 @@ class Scheduler(
                 req.init_next_round_input()
                 self.chunked_reqs[dp_rank] = adder.add_chunked_req(req)
 
-        # Collect existing LoRA IDs in the running batch if LoRA is enabled
+        # The LoRA limit spans all DP ranks, including continuing chunks.
         if self.lora_paths is not None:
-            lora_set = set()
+            lora_set = {req.lora_id for reqs in adder.can_run_list.values() for req in reqs}
             if self.running_batch is not None:
                 for info in self.running_batch.reqs_info:
                     if info.reqs:
-                        lora_set.update([req.lora_id for req in info.reqs])
+                        lora_set.update(req.lora_id for req in info.reqs)
 
         # Get requests from the waiting queue to a new prefill batch
         chunk_exhausted_dps = set()
@@ -2166,9 +2166,11 @@ class Scheduler(
             if dp_rank in chunk_exhausted_dps:
                 continue
 
+            rank_admissions = adder.can_run_list[dp_rank]
+            admitted_before = len(rank_admissions)
             # Check whether dp is full load
             if self.running_batch.reqs_info[dp_rank].batch_is_full or (
-                len(self.running_batch.reqs_info[dp_rank].reqs) + len(adder.can_run_list[dp_rank])
+                len(self.running_batch.reqs_info[dp_rank].reqs) + admitted_before
                 >= self.per_dp_max_running_requests
             ):
                 continue
@@ -2199,12 +2201,7 @@ class Scheduler(
             # This is GLOBAL - must be same across all DP ranks
             if (
                 self.lora_paths is not None
-                and len(
-                    lora_set
-                    | set([req.lora_id for reqs in adder.can_run_list.values() for req in reqs])
-                    | set([req.lora_id])
-                )
-                > self.max_loras_per_batch
+                and len(lora_set) + (req.lora_id not in lora_set) > self.max_loras_per_batch
             ):
                 break
 
@@ -2240,6 +2237,9 @@ class Scheduler(
 
             # H2D load-back happens inside add_one_req (after NO_TOKEN gate).
             res = adder.add_one_req(req)
+            # A DP budget stop can still append the request.
+            if self.lora_paths is not None and len(rank_admissions) > admitted_before:
+                lora_set.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
                 if _reserved_bid is not None and _host_pool is not None:
