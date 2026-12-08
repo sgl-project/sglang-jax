@@ -299,8 +299,11 @@ class Req:
             else origin_input_ids  # Before image padding
         )
         self.origin_input_ids = origin_input_ids
+        # Text requests arrive with radix_input_ids sharing origin_input_ids.
         self.radix_input_ids = (
-            radix_input_ids if radix_input_ids is not None else list(origin_input_ids)
+            list(origin_input_ids)
+            if radix_input_ids is None or radix_input_ids is origin_input_ids
+            else radix_input_ids
         )
         assert len(self.origin_input_ids) == len(self.radix_input_ids)
         # Multimodal inputs (e.g., image items and mrope positions) from tokenizer.
