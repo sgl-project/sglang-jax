@@ -36,6 +36,17 @@ logger = logging.getLogger(__name__)
 DETOKENIZER_MAX_STATES = int(os.environ.get("SGLANG_DETOKENIZER_MAX_STATES", 1 << 16))
 
 
+def _stop_prefix_suffix_len(text: str, stop_strs: list[str]) -> int:
+    """Find the longest suffix that could complete a stop string in a later chunk."""
+    longest = 0
+    for stop in stop_strs:
+        for length in range(min(len(text), len(stop) - 1), longest, -1):
+            if text.endswith(stop[:length]):
+                longest = length
+                break
+    return longest
+
+
 @dataclasses.dataclass
 class DecodeStatus:
     """Store the status of incremental decoding."""
@@ -262,6 +273,11 @@ class DetokenizerManager:
                 recv_obj.finished_reasons[i],
                 recv_obj.no_stop_trim[i],
             )
+            # Keep a possible stop prefix in the decode state until it matches,
+            # becomes ordinary text, or the request finishes for another reason.
+            output_end = len(output_str)
+            if recv_obj.finished_reasons[i] is None and not recv_obj.no_stop_trim[i]:
+                output_end -= _stop_prefix_suffix_len(output_str, recv_obj.stop_strs[i])
 
             processed_new_token_ids = process_special_tokens_spaces(
                 new_token_ids,
@@ -270,8 +286,8 @@ class DetokenizerManager:
             )
 
             # Incrementally send text.
-            incremental_output = output_str[s.sent_offset :]
-            s.sent_offset = len(output_str)
+            incremental_output = output_str[s.sent_offset : output_end]
+            s.sent_offset = output_end
             output_strs.append(incremental_output)
             output_ids_list.append(processed_new_token_ids)
 

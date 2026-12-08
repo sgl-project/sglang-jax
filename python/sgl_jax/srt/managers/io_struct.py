@@ -106,6 +106,7 @@ class BatchTokenIDOut:
     skip_special_tokens: list[bool]
     spaces_between_special_tokens: list[bool]
     no_stop_trim: list[bool]
+    stop_strs: list[list[str]]
 
     # Token counts
     prompt_tokens: list[int]

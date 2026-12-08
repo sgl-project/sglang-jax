@@ -813,6 +813,7 @@ class SchedulerOutputProcessorMixin:
         skip_special_tokens = []
         spaces_between_special_tokens = []
         no_stop_trim = []
+        stop_strs = []
         prompt_tokens = []
         completion_tokens = []
         cached_tokens = []
@@ -904,6 +905,7 @@ class SchedulerOutputProcessorMixin:
                     req.sampling_params.spaces_between_special_tokens
                 )
                 no_stop_trim.append(req.sampling_params.no_stop_trim)
+                stop_strs.append(req.sampling_params.stop_strs or [])
                 prompt_tokens.append(len(req.origin_input_ids))
                 completion_tokens.append(len(output_ids_))
                 cached_tokens.append(req.cached_tokens)
@@ -1003,6 +1005,7 @@ class SchedulerOutputProcessorMixin:
                 skip_special_tokens,
                 spaces_between_special_tokens,
                 no_stop_trim,
+                stop_strs,
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
