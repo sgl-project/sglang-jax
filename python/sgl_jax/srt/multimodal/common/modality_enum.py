@@ -420,8 +420,12 @@ def build_radix_input_ids(
     input_ids: list[int],
     mm_inputs: MultimodalInputs | dict | None,
 ) -> list[int]:
-    """Build the canonical token identity used by every radix-cache operation."""
+    """Build the canonical token identity used by every radix-cache operation.
+
+    Text requests return ``input_ids`` itself so request IPC pickles one list;
+    ``Req`` gives the scheduler its own radix copy.
+    """
     cache_input_ids = build_cache_input_ids(input_ids, mm_inputs)
-    radix_input_ids = cache_input_ids if cache_input_ids is not None else list(input_ids)
+    radix_input_ids = cache_input_ids if cache_input_ids is not None else input_ids
     assert len(radix_input_ids) == len(input_ids)
     return radix_input_ids
