@@ -1054,13 +1054,16 @@ class Scheduler(
                     self.last_batch.launch_done.wait()
                 self._flush_pending_h2d()
 
+            # An in-place pause can drain the result while retaining the
+            # prefill batch for its handoff to the running batch.
+            has_pending_result = bool(self.result_queue)
             if batch:
                 batch.launch_done = threading.Event()
                 with jax.profiler.TraceAnnotation("run_batch"):
                     result = self.run_batch(batch)
                 self.result_queue.append((batch.copy(), result))
 
-                if self.last_batch is None:
+                if not has_pending_result:
                     # Create a dummy first batch to start the pipeline for overlap schedule.
                     # It is now used for triggering the sampling_info_done event.
                     tmp_batch = ScheduleBatch.init_new(
@@ -1081,7 +1084,7 @@ class Scheduler(
                     with jax.profiler.TraceAnnotation("process_batch_result"):
                         self.process_batch_result(tmp_batch, None, batch.launch_done)
 
-            if self.last_batch:
+            if has_pending_result:
                 # Process the results of the last batch
                 tmp_batch, tmp_result = self.result_queue.popleft()
                 tmp_batch.next_batch_sampling_info = (
@@ -2889,10 +2892,11 @@ class Scheduler(
             self._drain_disagg_prefill_overlap_results()
         elif self.enable_overlap and self.server_args.disaggregation_mode == "decode":
             self._drain_disagg_decode_overlap_results()
-        elif self.enable_overlap and self.last_batch:
+        elif self.enable_overlap and self.result_queue:
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
-            self.last_batch = None
+            if self.pd:
+                self.last_batch = None
             self.cur_batch = None
 
         consumed = self._process_pending_chunked_aborts()
@@ -2910,15 +2914,33 @@ class Scheduler(
             # the peer would keep using the original wire ID. Let transfer
             # queues drain to a stable ownership boundary during the pause.
             self.running_batch.filter_batch()
-            all_reqs = [
-                req for info in self.running_batch.reqs_info for req in info.reqs if info.reqs
-            ]
             retracted_reqs = []
-            if len(all_reqs) != 0:
+            if not self.running_batch.is_empty():
                 # clear the kv cache
                 retracted_reqs = self.running_batch.retract_all(self.server_args)
-                for req in retracted_reqs:
-                    self._add_request_to_queue(req)
+
+            # A local prefill may still own requests that have yet to enter
+            # running_batch. Mixed prefill also carries some running requests.
+            if (
+                not self.pd
+                and self.last_batch is not None
+                and self.last_batch.forward_mode.is_extend()
+                and self.server_args.disaggregation_mode == "null"
+            ):
+                retracted_ids = {id(req) for req in retracted_reqs}
+                for dp_rank, info in enumerate(self.last_batch.reqs_info):
+                    for idx, req in enumerate(info.reqs or ()):
+                        if (
+                            req.finished()
+                            or id(req) in retracted_ids
+                            or req is self.chunked_reqs[dp_rank]
+                        ):
+                            continue
+                        self.last_batch.release_req(idx, dp_rank, 0, self.server_args)
+                        retracted_reqs.append(req)
+
+            for req in retracted_reqs:
+                self._add_request_to_queue(req)
 
             self._retract_parked_chunked_reqs(retracted_reqs)
             # Pathways PD: the helper above is a no-op there, but chunked

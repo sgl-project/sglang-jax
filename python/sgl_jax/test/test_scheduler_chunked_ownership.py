@@ -65,6 +65,7 @@ class TestSchedulerChunkedOwnership(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.dp_size = dp_size
         scheduler.pd = ""
+        scheduler.server_args = SimpleNamespace(disaggregation_mode="null")
         scheduler._engine_paused = False
         scheduler.enable_overlap = False
         scheduler.chunked_reqs = active_reqs
