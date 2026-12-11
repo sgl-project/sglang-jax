@@ -237,8 +237,13 @@ def _fused_chunk_parallel_prefill_local(
     d_k,
     d_v,
     kernel_size,
+    all_decode: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Adapt one local shard and its state pool to the fused-kernel ABI.
+
+    ``all_decode``: every sequence has exactly one token, so the whole batch
+    goes to the kernel's batched decode segment instead of one per-sequence
+    program each.
 
     Without tracking, the kernel may donate the incoming pools even in eager
     execution. Callers must use the returned pools after this call.
@@ -288,8 +293,9 @@ def _fused_chunk_parallel_prefill_local(
             state_indices,
             initial_recurrent,
         )
+    n_seq = state_indices.shape[0]
     distribution = jnp.asarray(
-        [0, 0, state_indices.shape[0]],
+        [n_seq, n_seq, n_seq] if all_decode else [0, 0, n_seq],
         dtype=jnp.int32,
     )
 
@@ -397,6 +403,7 @@ def fused_chunk_parallel_prefill(
     a_log,
     dt_bias,
     seq_lens,
+    all_decode: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run the thin adapter once per DP/TP shard."""
     metadata = backend.forward_metadata
@@ -462,6 +469,7 @@ def fused_chunk_parallel_prefill(
             d_k=backend.head_k_dim,
             d_v=backend.head_v_dim,
             kernel_size=backend.conv_kernel_size,
+            all_decode=all_decode,
         )
 
     in_specs = [
