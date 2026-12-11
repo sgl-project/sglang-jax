@@ -312,3 +312,97 @@ def test_real_vendor_no_tracking_matches_reference_and_resets_empty_slot(
             result[STATE_INDICES[-1]],
             original[STATE_INDICES[-1]] if empty_has_initial else jnp.zeros_like(original[0]),
         )
+
+
+@pytest.mark.parametrize("batch", [1, 16, 64])
+def test_real_vendor_all_decode_matches_reference_decode(monkeypatch, batch):
+    """A batch of one-token sequences in the kernel's batched decode segment
+    matches the JAX decode reference, including new requests (no initial
+    state) and the untouched slots of the pools."""
+    rng = np.random.default_rng(320 + batch)
+    pool_size = batch + 2
+    state_indices = jnp.asarray(np.arange(1, batch + 1, dtype=np.int32))
+    has_initial = rng.random(batch) < 0.75
+    has_initial[0] = batch == 1
+    has_initial = jnp.asarray(has_initial)
+    mixed_qkv = _random_bf16(rng, (batch, DIM))
+    b = _random_bf16(rng, (batch, N_V))
+    a = _random_bf16(rng, (batch, N_V))
+    conv_state = _random_bf16(rng, (pool_size, DIM, KERNEL_SIZE - 1), scale=0.03)
+    recurrent_state = jnp.asarray(
+        rng.standard_normal((pool_size, N_V, D_K, D_V)) * 0.01, dtype=jnp.float32
+    )
+    conv_weight = _random_bf16(rng, (DIM, KERNEL_SIZE), scale=0.03)
+    a_log = jnp.asarray(rng.uniform(-1.0, 0.0, (N_V,)), dtype=jnp.float32)
+    dt_bias = jnp.asarray(rng.uniform(-0.5, 0.5, (N_V,)), dtype=jnp.float32)
+    cu_seqlens = jnp.arange(batch + 1, dtype=jnp.int32)
+    # Continuing requests have earlier tokens; new ones only this token.
+    seq_lens = jnp.where(has_initial, 18, 1).astype(jnp.int32)
+
+    conv_out, expected_conv = jax_causal_conv1d_update(
+        mixed_qkv,
+        conv_state,
+        state_indices,
+        conv_weight,
+        activation="silu",
+        has_initial_state=has_initial,
+    )
+    expected_recurrent, expected_output = decode_gated_delta_rule_ref(
+        conv_out,
+        b,
+        a,
+        recurrent_state,
+        a_log,
+        dt_bias,
+        state_indices,
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        has_initial_state=has_initial,
+    )
+    expected = jax.block_until_ready((expected_output, expected_conv, expected_recurrent))
+
+    calls = []
+
+    def counted_vendor(*args, **kwargs):
+        calls.append(np.asarray(args[11]).tolist())  # the segment distribution
+        return fused_conv1d_gdn(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_fused_chunk_parallel_kernel", counted_vendor)
+    # Without tracking the kernel may donate the pools: pass copies.
+    actual = adapter._fused_chunk_parallel_prefill_local(
+        mixed_qkv,
+        b,
+        a,
+        jnp.array(conv_state, copy=True),
+        jnp.array(recurrent_state, copy=True),
+        conv_weight,
+        a_log,
+        dt_bias,
+        cu_seqlens,
+        state_indices,
+        None,
+        has_initial,
+        seq_lens,
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        all_decode=True,
+    )
+    actual = jax.block_until_ready(actual)
+    # Every sequence is in the decode segment.
+    assert calls == [[batch, batch, batch]]
+
+    for name, actual_value, expected_value in zip(
+        ("output", "conv_state", "recurrent_state"), actual, expected, strict=True
+    ):
+        actual_np = np.asarray(actual_value, dtype=np.float32)
+        expected_np = np.asarray(expected_value, dtype=np.float32)
+        if name == "output":
+            actual_np = actual_np.reshape(batch, -1)
+            expected_np = expected_np.reshape(batch, -1)
+        assert np.isfinite(actual_np).all(), name
+        np.testing.assert_allclose(actual_np, expected_np, rtol=2e-2, atol=5e-2, err_msg=name)

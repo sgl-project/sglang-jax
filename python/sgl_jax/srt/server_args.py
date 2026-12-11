@@ -209,6 +209,7 @@ class ServerArgs:
     # Kernel backend
     attention_backend: str | None = "fa"
     gdn_prefill_impl: str = "fused_chunk_parallel"
+    gdn_fused_decode_min_batch_size: int | None = None
     dsa_use_pallas: bool = True  # deprecated no-op; jnp-ref e2e path removed
     moe_backend: str = "epmoe"
     disable_jax_allreduce_metadata: bool = False
@@ -1641,7 +1642,19 @@ class ServerArgs:
                 "Choose the Qwen3.5 GDN prefill implementation. "
                 "'chunked_jax' uses the native JAX recurrence; "
                 "'fused_chunk_parallel' uses the Pallas fused Conv1D+GDN kernel. "
-                "Decode uses the base JAX implementation for both choices."
+                "Decode uses the base JAX implementation for both choices, unless "
+                "--gdn-fused-decode-min-batch-size is set."
+            ),
+        )
+        parser.add_argument(
+            "--gdn-fused-decode-min-batch-size",
+            type=int,
+            default=ServerArgs.gdn_fused_decode_min_batch_size,
+            help=(
+                "Run GDN decode batches whose padded size (summed over DP ranks) is at least "
+                "this value through the batched decode segment of the fused Conv1D+GDN kernel "
+                "(needs --gdn-prefill-impl fused_chunk_parallel). Smaller batches and batches "
+                "that track recurrent-state snapshots keep the JAX decode. Default: off."
             ),
         )
         parser.add_argument(

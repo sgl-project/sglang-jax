@@ -84,6 +84,7 @@ class GDNAttnBackend(LinearRecurrentAttnBackend):
         mesh: jax.sharding.Mesh,
         dtype: jnp.dtype | None = None,
         prefill_impl: str = "fused_chunk_parallel",
+        fused_decode_min_batch_size: int | None = None,
     ):
         super().__init__(mesh=mesh)
         self.num_k_heads = num_k_heads
@@ -146,6 +147,16 @@ class GDNAttnBackend(LinearRecurrentAttnBackend):
             self._prefill_callable = fused_chunk_parallel_prefill
         logger.info("GDN prefill implementation=%s", self.prefill_impl)
 
+        if fused_decode_min_batch_size is not None:
+            if fused_decode_min_batch_size < 1:
+                raise ValueError("gdn_fused_decode_min_batch_size must be at least 1.")
+            if self.prefill_impl != "fused_chunk_parallel":
+                raise ValueError(
+                    "gdn_fused_decode_min_batch_size needs gdn_prefill_impl='fused_chunk_parallel'."
+                )
+            logger.info("GDN fused decode for padded batches >= %d", fused_decode_min_batch_size)
+        self.fused_decode_min_batch_size = fused_decode_min_batch_size
+
     # ------------------------------------------------------------------
     # Dispatch
     # ------------------------------------------------------------------
@@ -194,7 +205,23 @@ class GDNAttnBackend(LinearRecurrentAttnBackend):
         recurrent_state, conv_states = self.get_layer_cache(recurrent_state_pool, layer.layer_id)
         conv_state = conv_states[0]
 
-        if forward_batch.forward_mode.is_decode():
+        if forward_batch.forward_mode.is_decode() and self._use_fused_decode(forward_batch):
+            # The fused Conv1D+GDN kernel's batched decode segment updates the
+            # pools in place, instead of the JAX gather -> step -> scatter.
+            out, new_conv, new_rec = fused_chunk_parallel_prefill(
+                self,
+                mixed_qkv,
+                conv_state,
+                recurrent_state,
+                b,
+                a,
+                conv1d_weight,
+                A_log,
+                dt_bias,
+                forward_batch.seq_lens,
+                all_decode=True,
+            )
+        elif forward_batch.forward_mode.is_decode():
             out, new_conv, new_rec = self.forward_decode(
                 mixed_qkv,
                 conv_state,
@@ -221,6 +248,20 @@ class GDNAttnBackend(LinearRecurrentAttnBackend):
         # (model layer reshapes back to [T, n_v, d_v] before output norm).
         out = out.reshape(out.shape[0], -1)
         return out, (new_rec, [new_conv])
+
+    def _use_fused_decode(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this decode batch goes through the fused kernel.
+
+        Small batches stay on the JAX path, where the kernel's fixed cost
+        dominates. The padded batch size is static, so each compiled shape
+        takes one path. Batches that track recurrent-state snapshots keep the
+        JAX path (the batched decode segment has no snapshot writes).
+        """
+        return (
+            self.fused_decode_min_batch_size is not None
+            and self.forward_metadata.recurrent_track_indices is None
+            and forward_batch.seq_lens.shape[0] >= self.fused_decode_min_batch_size
+        )
 
     # ------------------------------------------------------------------
     # Decode fast path

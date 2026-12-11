@@ -197,7 +197,7 @@ server startup.
 | Value | Behavior |
 |---|---|
 | `chunked_jax` | Run the native JAX Conv1D path with chunkwise-parallel GDN recurrence. |
-| `fused_chunk_parallel` | Process chunks in parallel with fused Conv1D and GDN recurrence. This is the default. Decode is unchanged. |
+| `fused_chunk_parallel` | Process chunks in parallel with fused Conv1D and GDN recurrence. This is the default. Decode is unchanged unless `--gdn-fused-decode-min-batch-size` is set. |
 
 The default fused path requires a supported TPU/BF16 configuration. Unsupported
 configurations fail during backend initialization; they do not silently fall
@@ -214,6 +214,17 @@ python3 -u -m sgl_jax.launch_server \
   --gdn-prefill-impl fused_chunk_parallel \
   <OTHER_SERVE_ARGUMENTS>
 ```
+
+### GDN Fused Decode
+
+`--gdn-fused-decode-min-batch-size N` (default off) runs GDN decode through the
+fused Conv1D+GDN kernel's batched decode segment when the padded decode batch
+(summed over DP ranks) has at least `N` requests. Smaller batches keep the JAX decode, which is faster
+there, and so do batches that track recurrent-state snapshots. It needs
+`--gdn-prefill-impl fused_chunk_parallel`; any other prefill implementation
+fails at backend initialization. Because the padded batch size is static, each
+compiled decode shape uses one path. With `--enable-recurrent-extra-buffer`,
+decode batches currently always track and keep the JAX decode.
 
 ## Feature-Specific Flags
 

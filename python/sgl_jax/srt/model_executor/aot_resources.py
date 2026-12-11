@@ -33,6 +33,7 @@ class AbstractResources(ModelRunnerKVCacheMixin):
             attention_backend=options.attention_backend,
             device=options.target,
             gdn_prefill_impl=ServerArgs.gdn_prefill_impl,
+            gdn_fused_decode_min_batch_size=ServerArgs.gdn_fused_decode_min_batch_size,
         )
         self.attention_tp_size = options.tp_size // options.dp_size
         self.dp_size = options.dp_size
