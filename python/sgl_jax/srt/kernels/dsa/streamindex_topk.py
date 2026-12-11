@@ -76,8 +76,9 @@ class MlaCase(Enum):
 def _scores_kernel(
     # Prefetch
     seq_lens_ref,  # [max_num_seqs]
-    page_indices_ref,  # [max_num_seqs * pages_per_seq]
+    page_indices_ref,  # [num_page_indices]
     cu_q_lens_ref,  # [max_num_seqs + 1]
+    cu_kv_pages_ref,  # [max_num_seqs + 1]
     start_end_seq_idx_ref,  # [2] (start_seq_idx, end_seq_idx)
     sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     bo_sz_ref,  # [2] row count of each output buffer's in-flight DMA (-1 = none)
@@ -85,34 +86,47 @@ def _scores_kernel(
     q_hbm_ref,  # [max_num_tokens, num_q_heads, head_dim]
     indexer_weights_hbm_ref,  # [max_num_tokens, num_q_heads]
     cache_kv_hbm_ref,  # [total_num_pages, page_size_per_kv_packing, kv_packing, lkv_dim]
-    scores_in_hbm_ref,  # aliased to the output
-    # Output
-    scores_hbm_ref,  # [max_num_tokens, num_sublanes_total, 128]
-    # Scratch
-    bkv_x2_ref,  # [2, bkv_buf_sz_per_kv_packing, kv_packing, lkv_dim]
-    bq_x2_ref,  # [2, bq_sz, num_q_heads, head_dim]
-    bq_weights_x2_ref,  # [2, bq_sz, num_q_heads]
-    scores_block_x2_ref,  # [2, bq_sz, num_sublanes_bkv, 128]
-    sems,  # [4, 2]
-    *,
+    *rest_refs,
     compression_ratio: int,
     static_q_len: int,
     bkv_p: int,
     bq_sz: int,
     seq_batch_size: int,
+    pages_per_seq: int,
     page_pool_size: int | None = None,
     num_bkv_max: int | None = None,
+    has_scores_in: bool = True,
+    skip_causal_mask: bool = False,
+    fast_token_scores: bool = False,
 ):
+    if has_scores_in:
+        (
+            scores_in_hbm_ref,
+            scores_hbm_ref,
+            bkv_x2_ref,
+            bq_x2_ref,
+            bq_weights_x2_ref,
+            scores_block_x2_ref,
+            sems,
+        ) = rest_refs[:7]
+        sub_scores_ref = rest_refs[7] if len(rest_refs) > 7 else None
+        del scores_in_hbm_ref
+    else:
+        (
+            scores_hbm_ref,
+            bkv_x2_ref,
+            bq_x2_ref,
+            bq_weights_x2_ref,
+            scores_block_x2_ref,
+            sems,
+        ) = rest_refs[:6]
+        sub_scores_ref = rest_refs[6] if len(rest_refs) > 6 else None
     _, num_q_heads, head_dim = q_hbm_ref.shape
     lkv_dim = cache_kv_hbm_ref.shape[-1]
 
     total_num_pages, page_size_per_kv_packing, kv_packing, _ = cache_kv_hbm_ref.shape
 
-    max_num_seqs = seq_lens_ref.shape[0]
     num_page_indices = page_indices_ref.shape[0]
-
-    assert num_page_indices % max_num_seqs == 0
-    pages_per_seq = num_page_indices // max_num_seqs
 
     # Validate against the KV dtype.
     kv_dtype = cache_kv_hbm_ref.dtype
@@ -200,7 +214,7 @@ def _scores_kernel(
             bkv_vmem_ref = bkv_x2_ref.at[bkv_sem_idx, batch_idx]
 
             kv_p_start = bkv_idx * bkv_p
-            page_indices_offset = (seq_idx + batch_idx) * pages_per_seq + kv_p_start
+            page_indices_offset = cu_kv_pages_ref[seq_idx + batch_idx] + kv_p_start
 
             if not wait:
 
@@ -229,20 +243,31 @@ def _scores_kernel(
                     return carry
 
                 if bkv_p > 64:
-                    # Large page blocks (page mode, bkv_p=128): a python-unrolled
-                    # per-page DMA loop bloats the Mosaic program and costs ~40s
-                    # of compile per kernel instance (measured v7x, T=8192); a
-                    # fori_loop compiles in <1s with identical steady-state
-                    # performance (DMA issue rate is not the bottleneck).
-                    lax.fori_loop(0, bkv_p, _start_fetch_page, None, unroll=False)
+                    # Large page blocks (page mode, bkv_p=128): only fetch pages
+                    # up to this sequence's actual kv_len instead of over-fetching
+                    # all 128 pages on partial blocks.
+                    seq_kv_len = seq_lens_ref[seq_idx + batch_idx] // compression_ratio
+                    page_tok_span = page_size_per_kv_packing * kv_packing
+                    valid_pages = jnp.clip(cdiv(seq_kv_len, page_tok_span) - kv_p_start, 0, bkv_p)
+                    lax.fori_loop(0, valid_pages, _start_fetch_page, None, unroll=False)
                 else:
                     # Keep the merged decode path (bkv_p<=64) byte-identical.
                     for i in range(bkv_p):
                         _start_fetch_page(i, None)
             else:
-                dma_bkv_sz = bkv_p * page_size_per_kv_packing
-                dst_kv = bkv_vmem_ref.at[pl.ds(0, dma_bkv_sz)]
-                _async_copy(src=dst_kv, dst=dst_kv, sem=sem, wait=True)
+                if bkv_p > 64:
+                    seq_kv_len = seq_lens_ref[seq_idx + batch_idx] // compression_ratio
+                    page_tok_span = page_size_per_kv_packing * kv_packing
+                    valid_pages = jnp.clip(cdiv(seq_kv_len, page_tok_span) - kv_p_start, 0, bkv_p)
+                    dma_bkv_sz = valid_pages * page_size_per_kv_packing
+                    @pl.when(dma_bkv_sz > 0)
+                    def _wait_valid(dma_bkv_sz=dma_bkv_sz, bkv_vmem_ref=bkv_vmem_ref, sem=sem):
+                        dst_kv = bkv_vmem_ref.at[pl.ds(0, dma_bkv_sz)]
+                        _async_copy(src=dst_kv, dst=dst_kv, sem=sem, wait=True)
+                else:
+                    dma_bkv_sz = bkv_p * page_size_per_kv_packing
+                    dst_kv = bkv_vmem_ref.at[pl.ds(0, dma_bkv_sz)]
+                    _async_copy(src=dst_kv, dst=dst_kv, sem=sem, wait=True)
 
     def _fetch_bq(seq_idx, bq_idx, bq_sem_idx, *, wait=False):
         for batch_idx in range(seq_batch_size):
@@ -392,11 +417,14 @@ def _scores_kernel(
                 s_summed = s.sum(axis=1)
                 if scale_val is not None:
                     s_summed = s_summed * scale_val
-                k_span = bkv_idx * bkv_sz + lax.broadcasted_iota(jnp.int32, s_summed.shape, 1)
-                valid_mask = k_span < kv_lens[batch_idx]
-                causal_mask = k_span <= bq_pos_compressed[:, None]
-                mask = jnp.logical_and(valid_mask, causal_mask)
-                s_summed = jnp.where(mask, s_summed, -jnp.inf)
+                if not skip_causal_mask:
+                    k_span = bkv_idx * bkv_sz + lax.broadcasted_iota(
+                        jnp.int32, s_summed.shape, 1
+                    )
+                    valid_mask = k_span < kv_lens[batch_idx]
+                    causal_mask = k_span <= bq_pos_compressed[:, None]
+                    mask = jnp.logical_and(valid_mask, causal_mask)
+                    s_summed = jnp.where(mask, s_summed, -jnp.inf)
                 if page_pool_size is not None:
                     # Page mode: max-pool token scores within each page. Columns
                     # are linear (compressed) kv positions, and bkv_sz is a whole
@@ -406,6 +434,48 @@ def _scores_kernel(
                 else:
                     ret.append(s_summed.reshape(-1, num_sublanes_bkv, 128))
             return jnp.concatenate(ret, axis=0)
+
+        use_fast_token_scores = (
+            fast_token_scores
+            and page_pool_size is None
+            and seq_batch_size == 1
+            and compression_ratio == 1
+            and num_q_heads == 32
+            and bq_sz >= 32
+            and (bq_sz % 16 == 0)
+            and bkv_sz >= 512
+            and (bkv_sz % 512 == 0)
+            and bkv_x2_ref.dtype != jnp.uint8
+        )
+
+        def num_bkv_for_bq(s_idx, q_blk):
+            if not skip_causal_mask:
+                kvl = seq_lens_ref[s_idx] // compression_ratio
+                return jnp.maximum(1, cdiv(kvl, bkv_sz))
+            q_s = cu_q_lens_ref[s_idx]
+            q_e = cu_q_lens_ref[s_idx + 1]
+            ql = q_e - q_s
+            sl = seq_lens_ref[s_idx]
+            kvl = sl // compression_ratio
+            sz_q = jnp.maximum(0, jnp.minimum(bq_sz, ql - q_blk * bq_sz))
+            max_vis = jnp.where(
+                sz_q > 0,
+                jnp.minimum(kvl, (sl - ql + q_blk * bq_sz + sz_q) // compression_ratio),
+                0,
+            )
+            return jnp.maximum(1, cdiv(max_vis, bkv_sz))
+
+        def get_next_bkv_ids_fast(seq_idx, bq_idx, bkv_idx, bkv_sem_idx):
+            cur_nbkv = num_bkv_for_bq(seq_idx, bq_idx)
+            next_bkv_idx = bkv_idx + 1
+            is_last_bkv = next_bkv_idx == cur_nbkv
+            next_bkv_idx = lax.select(is_last_bkv, 0, next_bkv_idx)
+            next_bq_idx = lax.select(is_last_bkv, bq_idx + 1, bq_idx)
+            is_last_bq = next_bq_idx == num_bq
+            next_bq_idx = lax.select(is_last_bq, 0, next_bq_idx)
+            next_seq_idx = lax.select(is_last_bq, seq_idx + seq_batch_size, seq_idx)
+            next_bkv_sem_idx = lax.select(bkv_sem_idx == 0, 1, 0)
+            return next_seq_idx, next_bq_idx, next_bkv_idx, next_bkv_sem_idx
 
         def compute_with_bq(bq_idx, _):
 
@@ -435,14 +505,95 @@ def _scores_kernel(
 
             # Wait for cur bq if not ready yet
             wait_fetch_bq(batch_start_seq_idx, bq_idx, bq_sem_idx)
-            bq_vec = load_bq(bq_sem_idx)
-            bq_weights_vec = load_bq_weights(bq_sem_idx)
 
-            # If seq_batch_size > 1, static_q_len is always 1, therefore sz is always
-            # 1 for all sequences within the batch.
             token_start = cu_q_lens_ref[batch_start_seq_idx] + bq_idx * bq_sz
             curr_q_end = cu_q_lens_ref[batch_start_seq_idx + 1]
             sz = jnp.maximum(0, jnp.minimum(bq_sz, curr_q_end - token_start))
+
+            if use_fast_token_scores:
+                bq_hm = bq_x2_ref.at[bq_sem_idx, 0, :bq_sz][...].transpose(1, 0, 2)
+                q_g0 = bq_hm[:16].reshape(16 * bq_sz, head_dim)
+                q_g1 = bq_hm[16:].reshape(16 * bq_sz, head_dim)
+                w_raw = bq_weights_x2_ref.at[bq_sem_idx, 0, :bq_sz][...].astype(jnp.float32)
+                lane_chunk = 512
+                words_per_chunk = lane_chunk // kv_packing
+                w_cols_g0 = [
+                    jnp.broadcast_to(w_raw[:, i : i + 1], (bq_sz, lane_chunk))
+                    for i in range(16)
+                ]
+                w_cols_g1 = [
+                    jnp.broadcast_to(w_raw[:, 16 + i : 17 + i], (bq_sz, lane_chunk))
+                    for i in range(16)
+                ]
+                cur_nbkv = num_bkv_for_bq(batch_start_seq_idx, bq_idx)
+
+                def compute_with_bkv_fast(bkv_idx, _):
+                    bkv_sem_idx = sem_ids_ref[1]
+                    next_seq_idx, _, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids_fast(
+                        batch_start_seq_idx, bq_idx, bkv_idx, bkv_sem_idx
+                    )
+
+                    @pl.when(next_seq_idx < end_seq_idx)
+                    def prefetch_next_bkv():
+                        sem_ids_ref[1] = next_bkv_sem_idx
+                        start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
+
+                    wait_fetch_bkv(batch_start_seq_idx, bkv_idx, bkv_sem_idx)
+                    chunk_scores = []
+                    for c in range(bkv_sz // lane_chunk):
+                        bkv_c = bkv_x2_ref.at[
+                            bkv_sem_idx, 0, pl.ds(c * words_per_chunk, words_per_chunk)
+                        ][...].reshape(lane_chunk, lkv_dim)[:, :head_dim]
+                        st0 = jnp.einsum(
+                            "nd,md->nm",
+                            q_g0,
+                            bkv_c,
+                            preferred_element_type=jnp.float32,
+                        )
+                        st1 = jnp.einsum(
+                            "nd,md->nm",
+                            q_g1,
+                            bkv_c,
+                            preferred_element_type=jnp.float32,
+                        )
+                        acc = None
+                        for i in range(16):
+                            r0 = jnp.maximum(
+                                st0[i * bq_sz : (i + 1) * bq_sz].astype(jnp.bfloat16),
+                                jnp.bfloat16(0.0),
+                            )
+                            t0 = r0.astype(jnp.float32) * w_cols_g0[i]
+                            acc = t0 if acc is None else acc + t0
+                            r1 = jnp.maximum(
+                                st1[i * bq_sz : (i + 1) * bq_sz].astype(jnp.bfloat16),
+                                jnp.bfloat16(0.0),
+                            )
+                            t1 = r1.astype(jnp.float32) * w_cols_g1[i]
+                            acc = acc + t1
+                        if not skip_causal_mask:
+                            k_span = (
+                                bkv_idx * bkv_sz
+                                + c * lane_chunk
+                                + lax.broadcasted_iota(jnp.int32, (bq_sz, lane_chunk), 1)
+                            )
+                            mask = (k_span < kv_lens[0]) & (
+                                k_span <= bq_pos_compressed_vec[0][:, None]
+                            )
+                            acc = jnp.where(mask, acc, -jnp.inf)
+                        chunk_scores.append(acc.reshape(bq_sz, lane_chunk // 128, 128))
+
+                    scores = jnp.concatenate(chunk_scores, axis=1)
+                    bo_sem_idx = sem_ids_ref[2]
+                    wait_send_scores(bo_sem_idx)
+                    scores_block_x2_ref[bo_sem_idx, ...] = scores
+                    start_send_scores(bo_sem_idx, sz, token_start, bkv_idx)
+                    sem_ids_ref[2] = lax.select(bo_sem_idx == 0, 1, 0)
+
+                lax.fori_loop(0, cur_nbkv, compute_with_bkv_fast, None, unroll=False)
+                return
+
+            bq_vec = load_bq(bq_sem_idx)
+            bq_weights_vec = load_bq_weights(bq_sem_idx)
 
             def compute_with_bkv(bkv_idx, _):
                 bkv_sem_idx = sem_ids_ref[1]
@@ -508,8 +659,6 @@ def _scores_kernel(
                 bq_pos_compressed_vec.append((q_pos + 1) // compression_ratio - 1)
 
             wait_fetch_bq(batch_start_seq_idx, bq_idx, bq_sem_idx)
-            bq_vec = load_bq(bq_sem_idx)
-            bq_weights_vec = load_bq_weights(bq_sem_idx)
 
             token_start = cu_q_lens_ref[batch_start_seq_idx] + bq_idx * bq_sz
             curr_q_end = cu_q_lens_ref[batch_start_seq_idx + 1]
@@ -530,32 +679,145 @@ def _scores_kernel(
                 scores_block_x2_ref.shape[1:], -jnp.inf, dtype=jnp.float32
             )
 
-            def compute_with_bkv_paged(bkv_idx, _):
-                bkv_sem_idx = sem_ids_ref[1]
-                next_seq_idx, _u, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
-                    batch_start_seq_idx, bq_idx, bkv_idx, bkv_sem_idx
+            use_fast_paged_scores = (
+                sub_scores_ref is not None
+                and seq_batch_size == 1
+                and compression_ratio == 1
+                and page_pool_size == 128
+                and bkv_p == 128
+                and num_q_heads == 32
+                and (bq_sz % 64 == 0)
+                and bkv_x2_ref.dtype != jnp.uint8
+            )
+
+            if use_fast_paged_scores:
+                bq_hm = bq_x2_ref.at[bq_sem_idx, 0, :bq_sz][...].transpose(1, 0, 2)
+                q_g0 = bq_hm[:16].reshape(16 * bq_sz, head_dim)
+                q_g1 = bq_hm[16:].reshape(16 * bq_sz, head_dim)
+                w_raw = bq_weights_x2_ref.at[bq_sem_idx, 0, :bq_sz][...].astype(jnp.float32)
+                w_cols_g0 = [
+                    jnp.broadcast_to(w_raw[:, i : i + 1], (bq_sz, 2048)) for i in range(16)
+                ]
+                w_cols_g1 = [
+                    jnp.broadcast_to(w_raw[:, 16 + i : 17 + i], (bq_sz, 2048))
+                    for i in range(16)
+                ]
+                min_q_pos = seq_lens[0] - q_lens[0] + bq_idx * bq_sz
+                max_valid_k = jnp.where(
+                    sz > 0, jnp.minimum(kv_lens[0] - 1, min_q_pos + sz - 1), -1
                 )
+                words_per_sub = 2048 // kv_packing
 
-                @pl.when(next_seq_idx < end_seq_idx)
-                def prefetch_next_bkv():
-                    sem_ids_ref[1] = next_bkv_sem_idx
-                    start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
+                def compute_with_bkv_paged_fast(bkv_idx, _):
+                    bkv_sem_idx = sem_ids_ref[1]
+                    next_seq_idx, _u, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
+                        batch_start_seq_idx, bq_idx, bkv_idx, bkv_sem_idx
+                    )
 
-                wait_fetch_bkv(batch_start_seq_idx, bkv_idx, bkv_sem_idx)
-                bkv_vec, scale_val_vec = load_bkv(bkv_sem_idx)
+                    @pl.when(next_seq_idx < end_seq_idx)
+                    def prefetch_next_bkv():
+                        sem_ids_ref[1] = next_bkv_sem_idx
+                        start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
 
-                page_scores = compute_scores(
-                    bq_vec,
-                    bkv_vec,
-                    scale_val_vec,
-                    bq_weights_vec,
-                    bq_pos_compressed_vec,
-                    bkv_idx,
-                )  # [rows, 128] — one pooled lane row per block
-                scores_block_x2_ref[bo_sem_idx, :, bkv_idx, :] = page_scores
-                return None
+                    wait_fetch_bkv(batch_start_seq_idx, bkv_idx, bkv_sem_idx)
+                    sub_scores_ref[...] = jnp.full(
+                        sub_scores_ref.shape, -jnp.inf, dtype=jnp.float32
+                    )
 
-            lax.fori_loop(0, num_bkv, compute_with_bkv_paged, None, unroll=False)
+                    for sub in range(8):
+                        sub_k_start = bkv_idx * bkv_sz + sub * 2048
+                        sub_k_end = sub_k_start + 2048
+
+                        @pl.when(sub_k_start <= max_valid_k)
+                        def _run_sub(
+                            sub=sub,
+                            sub_k_start=sub_k_start,
+                            sub_k_end=sub_k_end,
+                            bkv_sem_idx=bkv_sem_idx,
+                        ):
+                            bkv_sub = bkv_x2_ref.at[
+                                bkv_sem_idx, 0, pl.ds(sub * words_per_sub, words_per_sub)
+                            ][...].reshape(2048, bkv_x2_ref.shape[-1])[:, :head_dim]
+                            st0 = jnp.einsum(
+                                "nd,md->nm",
+                                q_g0,
+                                bkv_sub,
+                                preferred_element_type=jnp.float32,
+                            )
+                            st1 = jnp.einsum(
+                                "nd,md->nm",
+                                q_g1,
+                                bkv_sub,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = None
+                            for i in range(16):
+                                r0 = jnp.maximum(
+                                    st0[i * bq_sz : (i + 1) * bq_sz].astype(jnp.bfloat16),
+                                    jnp.bfloat16(0.0),
+                                )
+                                t0 = r0.astype(jnp.float32) * w_cols_g0[i]
+                                acc = t0 if acc is None else acc + t0
+                                r1 = jnp.maximum(
+                                    st1[i * bq_sz : (i + 1) * bq_sz].astype(jnp.bfloat16),
+                                    jnp.bfloat16(0.0),
+                                )
+                                t1 = r1.astype(jnp.float32) * w_cols_g1[i]
+                                acc = acc + t1
+
+                            is_interior = (
+                                (sz == bq_sz)
+                                & (sub_k_end <= min_q_pos + 1)
+                                & (sub_k_end <= kv_lens[0])
+                            )
+
+                            def _mask_boundary(a):
+                                k_span = sub_k_start + lax.broadcasted_iota(
+                                    jnp.int32, (bq_sz, 2048), 1
+                                )
+                                mask = (k_span < kv_lens[0]) & (
+                                    k_span <= bq_pos_compressed_vec[0][:, None]
+                                )
+                                return jnp.where(mask, a, -jnp.inf)
+
+                            acc = lax.cond(is_interior, lambda a: a, _mask_boundary, acc)
+                            sub_scores_ref[:, pl.ds(sub * 2048, 2048)] = acc
+
+                    page_scores = sub_scores_ref[...].reshape(bq_sz, 128, 128).max(axis=-1)
+                    scores_block_x2_ref[bo_sem_idx, :, bkv_idx, :] = page_scores
+                    return None
+
+                lax.fori_loop(0, num_bkv, compute_with_bkv_paged_fast, None, unroll=False)
+            else:
+                bq_vec = load_bq(bq_sem_idx)
+                bq_weights_vec = load_bq_weights(bq_sem_idx)
+
+                def compute_with_bkv_paged(bkv_idx, _):
+                    bkv_sem_idx = sem_ids_ref[1]
+                    next_seq_idx, _u, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
+                        batch_start_seq_idx, bq_idx, bkv_idx, bkv_sem_idx
+                    )
+
+                    @pl.when(next_seq_idx < end_seq_idx)
+                    def prefetch_next_bkv():
+                        sem_ids_ref[1] = next_bkv_sem_idx
+                        start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
+
+                    wait_fetch_bkv(batch_start_seq_idx, bkv_idx, bkv_sem_idx)
+                    bkv_vec, scale_val_vec = load_bkv(bkv_sem_idx)
+
+                    page_scores = compute_scores(
+                        bq_vec,
+                        bkv_vec,
+                        scale_val_vec,
+                        bq_weights_vec,
+                        bq_pos_compressed_vec,
+                        bkv_idx,
+                    )  # [rows, 128] — one pooled lane row per block
+                    scores_block_x2_ref[bo_sem_idx, :, bkv_idx, :] = page_scores
+                    return None
+
+                lax.fori_loop(0, num_bkv, compute_with_bkv_paged, None, unroll=False)
 
             start_send_page_scores(bo_sem_idx, sz, token_start)
             sem_ids_ref[2] = lax.select(bo_sem_idx == 0, 1, 0)
@@ -757,6 +1019,25 @@ def select_topk_indices(scores: jax.Array, k: int, *, backend: str = "auto") -> 
     return _sc_select(scores, k) if use_sc else _xla_select(scores, k)
 
 
+def _maybe_quantize_indexer_q_fp8(
+    q: jax.Array,
+    indexer_weights: jax.Array,
+    cache_kv: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    if (
+        is_tpu_runtime()
+        and cache_kv.dtype in (jnp.float8_e4m3fn, jnp.uint8)
+        and q.dtype != jnp.float8_e4m3fn
+        and os.environ.get("DSA_INDEXER_FP8_Q", "1") == "1"
+    ):
+        q_f32 = q.astype(jnp.float32)
+        q_amax = jnp.max(jnp.abs(q_f32), axis=-1, keepdims=True)
+        q_scale = jnp.maximum(q_amax / jnp.float32(448.0), jnp.float32(1e-12))
+        q = (q_f32 / q_scale).astype(jnp.float8_e4m3fn)
+        indexer_weights = indexer_weights.astype(jnp.float32) * q_scale.squeeze(-1)
+    return q, indexer_weights
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -767,6 +1048,9 @@ def select_topk_indices(scores: jax.Array, k: int, *, backend: str = "auto") -> 
         "vmem_limit_bytes",
         "decode_req_batch_size",
         "topk_backend",
+        "pages_per_seq",
+        "prefill_only",
+        "decode_only",
     ),
 )
 def streamindex_topk(
@@ -774,7 +1058,7 @@ def streamindex_topk(
     indexer_weights: jax.Array,  # [max_num_tokens, actual_num_q_heads]
     cache_kv: jax.Array,  # [total_num_pages, page_size_per_kv_packing, kv_packing, head_dim]
     seq_lens: jax.Array,  # i32[max_num_seqs]
-    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    page_indices: jax.Array,  # i32[num_page_indices]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
     distribution: jax.Array,  # i32[3]
     *,
@@ -785,6 +1069,10 @@ def streamindex_topk(
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
     decode_req_batch_size: int = 4,
     topk_backend: str = "auto",
+    cu_kv_pages: jax.Array | None = None,
+    pages_per_seq: int | None = None,
+    prefill_only: bool = False,
+    decode_only: bool = False,
 ) -> jax.Array:
     """StreamIndex Top-K retrieval.
 
@@ -832,6 +1120,7 @@ def streamindex_topk(
         num_queries_per_blocks = num_queries_per_block
 
     max_num_seqs = seq_lens.shape[0]
+    q, indexer_weights = _maybe_quantize_indexer_q_fp8(q, indexer_weights, cache_kv)
 
     original_dtype = q.dtype
 
@@ -840,7 +1129,10 @@ def streamindex_topk(
     lkv_dim = cache_kv.shape[-1]
     _, page_size_per_kv_packing, kv_packing, _ = cache_kv.shape
     page_size = page_size_per_kv_packing * kv_packing
-    pages_per_seq = page_indices.shape[0] // max_num_seqs
+    if pages_per_seq is None:
+        pages_per_seq = page_indices.shape[0] // max_num_seqs
+    if cu_kv_pages is None:
+        cu_kv_pages = jnp.arange(max_num_seqs + 1, dtype=jnp.int32) * pages_per_seq
 
     # Validate bkv_sz alignment due to TPU DMA constraints
     for bkv_p in num_kv_pages_per_blocks:
@@ -851,6 +1143,20 @@ def streamindex_topk(
             )
     num_sublanes_total = max(
         align_to(pages_per_seq, bkv_p) * page_size // 128 for bkv_p in num_kv_pages_per_blocks
+    )
+    total_score_cols = num_sublanes_total * 128
+    fast_token_scores = os.environ.get("DSA_INDEXER_FAST_TOKEN", "1") == "1"
+    use_fast_sc_topk = (
+        os.environ.get("DSA_FAST_SC_TOPK", "1") == "1"
+        and topk_backend in ("auto", "sc")
+        and sc_topk_available()
+        and (k % 16 == 0)
+        and (0 < k <= 4096)
+        and (total_score_cols % 16 == 0)
+        and (
+            topk_backend == "sc"
+            or total_score_cols >= int(os.environ.get("DSA_FAST_SC_TOPK_MIN_ENTRIES", "2048"))
+        )
     )
 
     def run_topk_kernel(
@@ -868,11 +1174,9 @@ def streamindex_topk(
         num_queries_per_block,
         seq_batch_size,
         case=MlaCase.MIXED,
+        skip_causal_mask: bool = False,
     ):
         _, num_q_heads, head_dim = q.shape
-        # Only support batching for decode sequences.
-        # TODO: support batching for decode sequences with speculative decoding
-        # enabled, e.g. static_q_len = gamma + 1.
         if seq_batch_size > 1:
             assert static_q_len == 1
 
@@ -885,16 +1189,16 @@ def streamindex_topk(
         bkv_buf_sz_per_kv_packing = bkv_sz_per_kv_packing
         num_sublanes_bkv = bkv_sz_per_kv_packing * kv_packing // 128
 
-        # If seq_batch_size > 1, caller already guaranteed that
-        # end_seq_idx - start_seq_idx % seq_batch_size == 0.
         grid = ((end_seq_idx - start_seq_idx) // seq_batch_size,)
+        has_scores_in = scores is not None
 
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),  # q
             pl.BlockSpec(memory_space=pltpu.HBM),  # prepared_indexer_weights
             pl.BlockSpec(memory_space=pltpu.HBM),  # cache_kv
-            pl.BlockSpec(memory_space=pltpu.HBM),  # scores_init (aliased to out)
         ]
+        if has_scores_in:
+            in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))  # scores_init
         out_specs = pl.BlockSpec(memory_space=pltpu.HBM)  # scores
 
         bkv_double_buf = pltpu.VMEM(
@@ -942,6 +1246,7 @@ def streamindex_topk(
             seq_lens,
             page_indices,
             cu_q_lens,
+            cu_kv_pages,
             jnp.array([start_seq_idx, end_seq_idx], jnp.int32),
             jnp.zeros((3,), jnp.int32),  # (bq, bkv, bo) sem indices
             jnp.full((2,), -1, jnp.int32),  # in-flight out DMA row counts
@@ -957,6 +1262,10 @@ def streamindex_topk(
                     bq_sz=bq_sz,
                     bkv_p=bkv_p,
                     seq_batch_size=seq_batch_size,
+                    pages_per_seq=pages_per_seq,
+                    has_scores_in=has_scores_in,
+                    skip_causal_mask=skip_causal_mask,
+                    fast_token_scores=fast_token_scores,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=len(scalar_prefetches),
@@ -974,85 +1283,309 @@ def streamindex_topk(
                     shape=(q.shape[0], num_sublanes_total, 128),
                     dtype=jnp.float32,
                 ),
-                input_output_aliases={len(scalar_prefetches) + 3: 0},
+                input_output_aliases=(
+                    {len(scalar_prefetches) + 3: 0} if has_scores_in else {}
+                ),
                 name=scope_name,
             )
         )
-        return kernel(
-            *scalar_prefetches,
+        operands = (q, prepared_indexer_weights, cache_kv) + ((scores,) if has_scores_in else ())
+        return kernel(*scalar_prefetches, *operands)
+
+    def _run_full_topk(_):
+        if not is_tpu_runtime():
+            # Pure-JAX CPU fallback so unit tests can trace both lax.cond branches on CPU.
+            cache_flat = cache_kv.reshape(-1, lkv_dim).astype(jnp.float32)
+            q_f32 = q.astype(jnp.float32)
+            w_f32 = indexer_weights[: q.shape[0]].astype(jnp.float32)
+            t_idx = jnp.arange(q.shape[0], dtype=jnp.int32)
+            num_valid_s = jnp.clip(distribution[2].astype(jnp.int32), 0, max_num_seqs)
+            seg = jnp.clip(
+                jnp.searchsorted(cu_q_lens, t_idx, side="right").astype(jnp.int32) - 1,
+                0,
+                max(0, max_num_seqs - 1),
+            )
+            q_start = cu_q_lens[seg]
+            q_end = cu_q_lens[seg + 1]
+            q_len = q_end - q_start
+            kv_len = seq_lens[seg]
+            valid_q = (t_idx < cu_q_lens[num_valid_s]) & (t_idx >= q_start) & (t_idx < q_end) & (kv_len > 0)
+            q_pos = kv_len - q_len + (t_idx - q_start)
+            max_tok = pages_per_seq * page_size
+            tok_cols = jnp.arange(max_tok, dtype=jnp.int32)
+            pt_idx = jnp.clip(
+                seg[:, None] * pages_per_seq + (tok_cols[None, :] // page_size),
+                0,
+                max(0, page_indices.shape[0] - 1),
+            )
+            phys = page_indices[pt_idx] * page_size + (tok_cols[None, :] % page_size)
+            kv_g = cache_flat[jnp.clip(phys, 0, max(0, cache_flat.shape[0] - 1))]  # [T, max_tok, D]
+            dots = jnp.maximum(jnp.einsum("thd,tkd->thk", q_f32, kv_g), 0.0)
+            sc = jnp.einsum("thk,th->tk", dots, w_f32)
+            vis = valid_q[:, None] & (tok_cols[None, :] <= q_pos[:, None]) & (tok_cols[None, :] < kv_len[:, None])
+            sc = jnp.where(vis, sc, -jnp.inf)
+            top_v, top_i = jax.lax.top_k(sc, min(k, max_tok))
+            res = jnp.where(top_v > -jnp.inf, top_i, -1).astype(jnp.int32)
+            if res.shape[1] < k:
+                res = jnp.pad(res, ((0, 0), (0, k - res.shape[1])), constant_values=-1)
+            return res
+
+        if use_fast_sc_topk:
+            from sgl_jax.srt.kernels.dsa.sparsecore_topk import sparsecore_topk
+
+            t_idx = jnp.arange(q.shape[0], dtype=jnp.int32)
+            num_valid_s = jnp.clip(distribution[2].astype(jnp.int32), 0, max_num_seqs)
+            total_valid_q = cu_q_lens[num_valid_s]
+            seg = jnp.clip(
+                jnp.searchsorted(cu_q_lens, t_idx, side="right").astype(jnp.int32) - 1,
+                0,
+                max(0, max_num_seqs - 1),
+            )
+            q_start = cu_q_lens[seg]
+            q_end = cu_q_lens[seg + 1]
+            q_len = q_end - q_start
+            seq_len_row = seq_lens[seg]
+            kv_len_comp = seq_len_row // compression_ratio
+            valid_q = (
+                (t_idx < total_valid_q)
+                & (t_idx >= q_start)
+                & (t_idx < q_end)
+                & (kv_len_comp > 0)
+            )
+            q_pos = seq_len_row - q_len + (t_idx - q_start)
+            vis_len = (q_pos + 1) // compression_ratio
+            causal_row_lengths = jnp.where(
+                valid_q, jnp.clip(vis_len, 0, kv_len_comp), 0
+            ).astype(jnp.int32)
+
+            if prefill_only:
+                scores = run_topk_kernel(
+                    q,
+                    prepared_indexer_weights,
+                    cache_kv,
+                    None,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    num_kv_pages_per_block=num_kv_pages_per_blocks[2],
+                    num_queries_per_block=num_queries_per_blocks[2],
+                    start_seq_idx=jnp.array(0, dtype=jnp.int32),
+                    end_seq_idx=distribution[2],
+                    static_q_len=None,
+                    seq_batch_size=1,
+                    case=MlaCase.MIXED,
+                    skip_causal_mask=True,
+                )
+            elif decode_only:
+                if q.shape[0] >= decode_req_batch_size:
+                    decode_batch_end = (
+                        distribution[0] // decode_req_batch_size * decode_req_batch_size
+                    )
+                    scores = run_topk_kernel(
+                        q,
+                        prepared_indexer_weights,
+                        cache_kv,
+                        None,
+                        seq_lens,
+                        page_indices,
+                        cu_q_lens,
+                        num_kv_pages_per_block=num_kv_pages_per_blocks[0],
+                        num_queries_per_block=num_queries_per_blocks[0],
+                        start_seq_idx=jnp.array(0, dtype=jnp.int32),
+                        end_seq_idx=decode_batch_end,
+                        static_q_len=1,
+                        seq_batch_size=decode_req_batch_size,
+                        case=MlaCase.DECODE,
+                        skip_causal_mask=True,
+                    )
+                else:
+                    decode_batch_end = jnp.array(0, dtype=jnp.int32)
+                    scores = None
+                scores = run_topk_kernel(
+                    q,
+                    prepared_indexer_weights,
+                    cache_kv,
+                    scores,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    num_kv_pages_per_block=num_kv_pages_per_blocks[0],
+                    num_queries_per_block=num_queries_per_blocks[0],
+                    start_seq_idx=decode_batch_end,
+                    end_seq_idx=distribution[1],
+                    static_q_len=1,
+                    seq_batch_size=1,
+                    case=MlaCase.DECODE,
+                    skip_causal_mask=True,
+                )
+            else:
+                if q.shape[0] >= decode_req_batch_size:
+                    decode_batch_end = (
+                        distribution[0] // decode_req_batch_size * decode_req_batch_size
+                    )
+                    scores = run_topk_kernel(
+                        q,
+                        prepared_indexer_weights,
+                        cache_kv,
+                        None,
+                        seq_lens,
+                        page_indices,
+                        cu_q_lens,
+                        num_kv_pages_per_block=num_kv_pages_per_blocks[0],
+                        num_queries_per_block=num_queries_per_blocks[0],
+                        start_seq_idx=jnp.array(0, dtype=jnp.int32),
+                        end_seq_idx=decode_batch_end,
+                        static_q_len=1,
+                        seq_batch_size=decode_req_batch_size,
+                        case=MlaCase.DECODE,
+                        skip_causal_mask=True,
+                    )
+                else:
+                    decode_batch_end = jnp.array(0, dtype=jnp.int32)
+                    scores = None
+                scores = run_topk_kernel(
+                    q,
+                    prepared_indexer_weights,
+                    cache_kv,
+                    scores,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    num_kv_pages_per_block=num_kv_pages_per_blocks[0],
+                    num_queries_per_block=num_queries_per_blocks[0],
+                    start_seq_idx=decode_batch_end,
+                    end_seq_idx=distribution[1],
+                    static_q_len=1,
+                    seq_batch_size=1,
+                    case=MlaCase.DECODE,
+                    skip_causal_mask=True,
+                )
+                scores = run_topk_kernel(
+                    q,
+                    prepared_indexer_weights,
+                    cache_kv,
+                    scores,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    num_kv_pages_per_block=num_kv_pages_per_blocks[2],
+                    num_queries_per_block=num_queries_per_blocks[2],
+                    start_seq_idx=distribution[1],
+                    end_seq_idx=distribution[2],
+                    static_q_len=None,
+                    seq_batch_size=1,
+                    case=MlaCase.MIXED,
+                    skip_causal_mask=True,
+                )
+
+            scores = scores.reshape(q.shape[0], -1)
+            topk_idxs = sparsecore_topk(scores, k, row_lengths=causal_row_lengths)
+            return topk_idxs[: q.shape[0], :k].astype(jnp.int32)
+
+        # Pre-fill the output with -inf and alias it, so masked / unwritten
+        # columns are already -inf.
+        scores_init = jnp.full(
+            (q.shape[0], num_sublanes_total, 128),
+            -jnp.inf,
+            dtype=jnp.float32,
+        )
+
+        # TODO: we shall sort the sequences by length, so that multiple decode
+        # sequences in one batch have similar lengths to reduce waste of compute.
+        # With the same batch size, the longest sequence will determine number of
+        # blocks to run computation for.
+        if q.shape[0] >= decode_req_batch_size:
+            decode_batch_end = distribution[0] // decode_req_batch_size * decode_req_batch_size
+            scores = run_topk_kernel(
+                q,
+                prepared_indexer_weights,
+                cache_kv,
+                scores_init,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                num_kv_pages_per_block=num_kv_pages_per_blocks[0],
+                num_queries_per_block=num_queries_per_blocks[0],
+                start_seq_idx=jnp.array(0),
+                end_seq_idx=decode_batch_end,
+                static_q_len=1,
+                seq_batch_size=decode_req_batch_size,
+                case=MlaCase.DECODE,
+            )
+        else:
+            decode_batch_end = jnp.array(0, dtype=jnp.int32)
+            scores = scores_init
+        # Handle num_decode_seqs % decode_req_batch_size != 0 case.
+        scores = run_topk_kernel(
             q,
             prepared_indexer_weights,
             cache_kv,
             scores,
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            num_kv_pages_per_block=num_kv_pages_per_blocks[0],
+            num_queries_per_block=num_queries_per_blocks[0],
+            start_seq_idx=decode_batch_end,
+            end_seq_idx=distribution[1],
+            static_q_len=1,
+            seq_batch_size=1,
+            case=MlaCase.DECODE,
         )
 
-    # Pre-fill the output with -inf and alias it, so masked / unwritten
-    # columns are already -inf.
-    scores_init = jnp.full(
-        (q.shape[0], num_sublanes_total, 128),
-        -jnp.inf,
-        dtype=jnp.float32,
-    )
+        scores = run_topk_kernel(
+            q,
+            prepared_indexer_weights,
+            cache_kv,
+            scores,
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            num_kv_pages_per_block=num_kv_pages_per_blocks[2],
+            num_queries_per_block=num_queries_per_blocks[2],
+            start_seq_idx=distribution[1],
+            end_seq_idx=distribution[2],
+            static_q_len=None,
+            seq_batch_size=1,
+            case=MlaCase.MIXED,
+        )
 
-    # TODO: we shall sort the sequences by length, so that multiple decode
-    # sequences in one batch have similar lengths to reduce waste of compute.
-    # With the same batch size, the longest sequence will determine number of
-    # blocks to run computation for.
-    decode_batch_end = distribution[0] // decode_req_batch_size * decode_req_batch_size
-    scores = run_topk_kernel(
-        q,
-        prepared_indexer_weights,
-        cache_kv,
-        scores_init,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        num_kv_pages_per_block=num_kv_pages_per_blocks[0],
-        num_queries_per_block=num_queries_per_blocks[0],
-        start_seq_idx=jnp.array(0),
-        end_seq_idx=decode_batch_end,
-        static_q_len=1,
-        seq_batch_size=decode_req_batch_size,
-        case=MlaCase.DECODE,
-    )
-    # Handle num_decode_seqs % decode_req_batch_size != 0 case.
-    scores = run_topk_kernel(
-        q,
-        prepared_indexer_weights,
-        cache_kv,
-        scores,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        num_kv_pages_per_block=num_kv_pages_per_blocks[0],
-        num_queries_per_block=num_queries_per_blocks[0],
-        start_seq_idx=decode_batch_end,
-        end_seq_idx=distribution[1],
-        static_q_len=1,
-        seq_batch_size=1,
-        case=MlaCase.DECODE,
-    )
+        scores = scores.reshape(q.shape[0], -1)
+        topk_idxs = select_topk_indices(scores, k, backend=topk_backend)
+        return topk_idxs[: q.shape[0], :k].astype(jnp.int32)
 
-    scores = run_topk_kernel(
-        q,
-        prepared_indexer_weights,
-        cache_kv,
-        scores,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        num_kv_pages_per_block=num_kv_pages_per_blocks[2],
-        num_queries_per_block=num_queries_per_blocks[2],
-        start_seq_idx=distribution[1],
-        end_seq_idx=distribution[2],
-        static_q_len=None,
-        seq_batch_size=1,
-        case=MlaCase.MIXED,
-    )
+    if compression_ratio == 1 and os.environ.get("DSA_STREAMIDX_EARLY_EXIT", "1") == "1":
+        num_seqs_valid = jnp.clip(distribution[2].astype(jnp.int32), 0, max_num_seqs)
+        active_seq_lens = jnp.where(
+            jnp.arange(max_num_seqs, dtype=jnp.int32) < num_seqs_valid, seq_lens, 0
+        )
 
-    scores = scores.reshape(q.shape[0], -1)
-    topk_idxs = select_topk_indices(scores, k, backend=topk_backend)
-    return topk_idxs[: q.shape[0], :k]
+        def _early_exit_tokens(_):
+            t_out = q.shape[0]
+            t_idx = jnp.arange(t_out, dtype=jnp.int32)
+            seg = jnp.clip(
+                jnp.searchsorted(cu_q_lens, t_idx, side="right").astype(jnp.int32) - 1,
+                0,
+                max(0, max_num_seqs - 1),
+            )
+            q_start = cu_q_lens[seg]
+            q_end = cu_q_lens[seg + 1]
+            q_len = q_end - q_start
+            kv_len = seq_lens[seg]
+            valid_q = (
+                (t_idx < cu_q_lens[num_seqs_valid])
+                & (t_idx >= q_start)
+                & (t_idx < q_end)
+                & (kv_len > 0)
+            )
+            q_pos = kv_len - q_len + (t_idx - q_start)
+            num_vis = jnp.where(valid_q & (q_pos >= 0), jnp.clip(q_pos + 1, 0, k), 0)
+            cols = jnp.arange(k, dtype=jnp.int32)[None, :]
+            return jnp.where(cols < num_vis[:, None], cols, -1).astype(jnp.int32)
+
+        return jax.lax.cond(jnp.max(active_seq_lens) <= k, _early_exit_tokens, _run_full_topk, None)
+
+    return _run_full_topk(None)
 
 
 @functools.partial(
@@ -1063,6 +1596,7 @@ def streamindex_topk(
         "num_kv_pages_per_block",
         "num_queries_per_block",
         "vmem_limit_bytes",
+        "pages_per_seq",
     ),
 )
 def streamindex_page_topk(
@@ -1070,7 +1604,7 @@ def streamindex_page_topk(
     indexer_weights: jax.Array,  # [max_num_tokens, num_q_heads]
     cache_kv: jax.Array,  # [total_pages, page_size_per_kv_packing, kv_packing, lkv]
     seq_lens: jax.Array,  # i32[max_num_seqs]
-    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    page_indices: jax.Array,  # i32[num_page_indices]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
     num_seqs: jax.Array,  # i32[] number of valid sequences
     *,
@@ -1079,6 +1613,8 @@ def streamindex_page_topk(
     num_kv_pages_per_block: int = 128,
     num_queries_per_block: int = 512,
     vmem_limit_bytes: int | None = 64 * 1024 * 1024,
+    cu_kv_pages: jax.Array | None = None,
+    pages_per_seq: int | None = None,
 ) -> jax.Array:
     """Page-level lightning-indexer top-k (prefill/extend form).
 
@@ -1091,6 +1627,7 @@ def streamindex_page_topk(
       i32[T, k_pages] seq-local page ids per query token; -1 for padding.
     """
     max_num_seqs = seq_lens.shape[0]
+    q, indexer_weights = _maybe_quantize_indexer_q_fp8(q, indexer_weights, cache_kv)
     original_dtype = q.dtype
     prepared_indexer_weights = prepare_index_weights(indexer_weights, original_dtype)
     q = prepare_q_inputs(q)
@@ -1098,7 +1635,10 @@ def streamindex_page_topk(
     lkv_dim = cache_kv.shape[-1]
     _, page_size_per_kv_packing, kv_packing, _ = cache_kv.shape
     page_size = page_size_per_kv_packing * kv_packing
-    pages_per_seq = page_indices.shape[0] // max_num_seqs
+    if pages_per_seq is None:
+        pages_per_seq = page_indices.shape[0] // max_num_seqs
+    if cu_kv_pages is None:
+        cu_kv_pages = jnp.arange(max_num_seqs + 1, dtype=jnp.int32) * pages_per_seq
     if compression_ratio != 1:
         raise NotImplementedError(
             "page mode is validated for compression_ratio=1 only (GLM); the"
@@ -1113,70 +1653,173 @@ def streamindex_page_topk(
     num_bkv_max = cdiv(pages_per_seq, bkv_p)
     num_page_cols = align_to(num_bkv_max * bkv_p, 128)
     num_page_sublanes = num_page_cols // 128
+    # Cap bq_sz at long context or large bkv_sz so double-buffered page scores
+    # f32[2, bq_sz, num_page_sublanes, 128] + bq buffers + vreg spill slots fit in 64 MiB VMEM.
+    if num_page_sublanes >= 32 or page_size * bkv_p >= 16384:
+        bq_sz = min(bq_sz, 64)
     bkv_sz = page_size * bkv_p // compression_ratio
     if bkv_sz % 128 != 0:
         raise ValueError(f"bkv block token span ({bkv_sz}) must be a multiple of 128.")
 
     T = q.shape[0]
-    scores_init = jnp.full((T, num_page_sublanes, 128), -jnp.inf, dtype=jnp.float32)
 
-    in_specs = [
-        pl.BlockSpec(memory_space=pltpu.HBM),
-        pl.BlockSpec(memory_space=pltpu.HBM),
-        pl.BlockSpec(memory_space=pltpu.HBM),
-        pl.BlockSpec(memory_space=pltpu.HBM),
-    ]
-    out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
+    def _run_full_page_topk(_):
+        if not is_tpu_runtime():
+            cache_pages = cache_kv.reshape(-1, page_size, lkv_dim).astype(jnp.float32)
+            q_f32 = q.astype(jnp.float32)
+            w_f32 = indexer_weights[:T].astype(jnp.float32)
+            t_idx = jnp.arange(T, dtype=jnp.int32)
+            num_valid_s = jnp.clip(num_seqs.astype(jnp.int32), 0, max_num_seqs)
+            seg = jnp.clip(
+                jnp.searchsorted(cu_q_lens, t_idx, side="right").astype(jnp.int32) - 1,
+                0,
+                max(0, max_num_seqs - 1),
+            )
+            q_start = cu_q_lens[seg]
+            q_end = cu_q_lens[seg + 1]
+            q_len = q_end - q_start
+            kv_len = seq_lens[seg]
+            valid_q = (t_idx < cu_q_lens[num_valid_s]) & (t_idx >= q_start) & (t_idx < q_end) & (kv_len > 0)
+            q_pos = kv_len - q_len + (t_idx - q_start)
+            p_cols = jnp.arange(pages_per_seq, dtype=jnp.int32)
+            pt_base = cu_kv_pages[seg]
+            pt_end = cu_kv_pages[seg + 1]
+            pt_unclipped = pt_base[:, None] + p_cols[None, :]
+            pt_idx = jnp.clip(pt_unclipped, 0, max(0, page_indices.shape[0] - 1))
+            phys_p = jnp.clip(page_indices[pt_idx], 0, max(0, cache_pages.shape[0] - 1))
+            kv_p = cache_pages[phys_p]  # [T, pages_per_seq, page_size, D]
+            dots = jnp.maximum(jnp.einsum("thd,tpmd->tphm", q_f32, kv_p), 0.0)
+            tok_sc = jnp.einsum("tphm,th->tpm", dots, w_f32)
+            tok_idx = p_cols[None, :, None] * page_size + jnp.arange(page_size, dtype=jnp.int32)[None, None, :]
+            vis = (
+                valid_q[:, None, None]
+                & (pt_unclipped[:, :, None] < pt_end[:, None, None])
+                & (tok_idx <= q_pos[:, None, None])
+                & (tok_idx < kv_len[:, None, None])
+            )
+            tok_sc = jnp.where(vis, tok_sc, -jnp.inf)
+            page_sc = jnp.max(tok_sc, axis=-1)
+            top_v, top_i = jax.lax.top_k(page_sc, min(k_pages, pages_per_seq))
+            res = jnp.where(top_v > -jnp.inf, top_i, -1).astype(jnp.int32)
+            if res.shape[1] < k_pages:
+                res = jnp.pad(res, ((0, 0), (0, k_pages - res.shape[1])), constant_values=-1)
+            return res
 
-    scratch_shapes = [
-        pltpu.VMEM((2, 1, bkv_p * page_size_per_kv_packing, kv_packing, lkv_dim), cache_kv.dtype),
-        pltpu.VMEM((2, 1, bq_sz, num_q_heads, head_dim), q.dtype),
-        pltpu.VMEM((2, 1, bq_sz, num_q_heads), prepared_indexer_weights.dtype),
-        pltpu.VMEM((2, bq_sz, num_page_sublanes, 128), jnp.float32),
-        pltpu.SemaphoreType.DMA((4, 2, 1)),
-    ]
+        scores_init = jnp.full((T, num_page_sublanes, 128), -jnp.inf, dtype=jnp.float32)
 
-    scalar_prefetches = (
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        jnp.stack([jnp.int32(0), num_seqs.astype(jnp.int32)]),
-        jnp.zeros((3,), jnp.int32),
-        jnp.full((2,), -1, jnp.int32),
-    )
+        in_specs = [
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ]
+        out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
 
-    scope_name = f"StreamIdxPageTC-bq_{bq_sz}-bkvp_{bkv_p}"
-    kernel = jax.named_scope(scope_name)(
-        pl.pallas_call(
-            functools.partial(
-                _scores_kernel,
-                compression_ratio=compression_ratio,
-                static_q_len=None,
-                bq_sz=bq_sz,
-                bkv_p=bkv_p,
-                seq_batch_size=1,
-                page_pool_size=page_size,
-                num_bkv_max=num_bkv_max,
-            ),
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=len(scalar_prefetches),
-                in_specs=in_specs,
-                out_specs=out_specs,
-                grid=(num_seqs.astype(jnp.int32),),
-                scratch_shapes=scratch_shapes,
-            ),
-            compiler_params=pltpu.CompilerParams(
-                dimension_semantics=("arbitrary",),
-                vmem_limit_bytes=vmem_limit_bytes,
-                disable_bounds_checks=True,
-            ),
-            out_shape=jax.ShapeDtypeStruct(shape=(T, num_page_sublanes, 128), dtype=jnp.float32),
-            input_output_aliases={len(scalar_prefetches) + 3: 0},
-            name=scope_name,
+        use_fast_paged_scratch = (
+            compression_ratio == 1
+            and page_size == 128
+            and bkv_p == 128
+            and num_q_heads == 32
+            and (bq_sz % 64 == 0)
+            and cache_kv.dtype != jnp.uint8
+            and os.environ.get("DSA_INDEXER_FAST_PAGED", "1") == "1"
         )
-    )
-    page_scores = kernel(*scalar_prefetches, q, prepared_indexer_weights, cache_kv, scores_init)
+        scratch_shapes = [
+            pltpu.VMEM(
+                (2, 1, bkv_p * page_size_per_kv_packing, kv_packing, lkv_dim), cache_kv.dtype
+            ),
+            pltpu.VMEM((2, 1, bq_sz, num_q_heads, head_dim), q.dtype),
+            pltpu.VMEM((2, 1, bq_sz, num_q_heads), prepared_indexer_weights.dtype),
+            pltpu.VMEM((2, bq_sz, num_page_sublanes, 128), jnp.float32),
+            pltpu.SemaphoreType.DMA((4, 2, 1)),
+            pltpu.VMEM((bq_sz, bkv_sz), jnp.float32) if use_fast_paged_scratch else None,
+        ]
 
-    page_scores = page_scores.reshape(T, num_page_cols)[:, :pages_per_seq]
-    top_vals, top_idxs = jax.lax.top_k(page_scores, k_pages)
-    return jnp.where(top_vals > -jnp.inf, top_idxs, -1)
+        scalar_prefetches = (
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            cu_kv_pages,
+            jnp.stack([jnp.int32(0), num_seqs.astype(jnp.int32)]),
+            jnp.zeros((3,), jnp.int32),
+            jnp.full((2,), -1, jnp.int32),
+        )
+
+        scope_name = f"StreamIdxPageTC-bq_{bq_sz}-bkvp_{bkv_p}"
+        kernel = jax.named_scope(scope_name)(
+            pl.pallas_call(
+                functools.partial(
+                    _scores_kernel,
+                    compression_ratio=compression_ratio,
+                    static_q_len=None,
+                    bq_sz=bq_sz,
+                    bkv_p=bkv_p,
+                    seq_batch_size=1,
+                    pages_per_seq=pages_per_seq,
+                    page_pool_size=page_size,
+                    num_bkv_max=num_bkv_max,
+                ),
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=len(scalar_prefetches),
+                    in_specs=in_specs,
+                    out_specs=out_specs,
+                    grid=(num_seqs.astype(jnp.int32),),
+                    scratch_shapes=scratch_shapes,
+                ),
+                compiler_params=pltpu.CompilerParams(
+                    dimension_semantics=("arbitrary",),
+                    vmem_limit_bytes=vmem_limit_bytes,
+                    disable_bounds_checks=True,
+                ),
+                out_shape=jax.ShapeDtypeStruct(
+                    shape=(T, num_page_sublanes, 128), dtype=jnp.float32
+                ),
+                input_output_aliases={len(scalar_prefetches) + 3: 0},
+                name=scope_name,
+            )
+        )
+        page_scores = kernel(*scalar_prefetches, q, prepared_indexer_weights, cache_kv, scores_init)
+
+        page_scores = page_scores.reshape(T, num_page_cols)[:, :pages_per_seq]
+        top_vals, top_idxs = jax.lax.top_k(page_scores, k_pages)
+        return jnp.where(top_vals > -jnp.inf, top_idxs, -1).astype(jnp.int32)
+
+    if compression_ratio == 1 and os.environ.get("DSA_STREAMIDX_EARLY_EXIT", "1") == "1":
+        num_seqs_valid = jnp.clip(num_seqs.astype(jnp.int32), 0, max_num_seqs)
+        active_seq_lens = jnp.where(
+            jnp.arange(max_num_seqs, dtype=jnp.int32) < num_seqs_valid, seq_lens, 0
+        )
+
+        def _early_exit_pages(_):
+            t_idx = jnp.arange(T, dtype=jnp.int32)
+            seg = jnp.clip(
+                jnp.searchsorted(cu_q_lens, t_idx, side="right").astype(jnp.int32) - 1,
+                0,
+                max(0, max_num_seqs - 1),
+            )
+            q_start = cu_q_lens[seg]
+            q_end = cu_q_lens[seg + 1]
+            q_len = q_end - q_start
+            kv_len = seq_lens[seg]
+            valid_q = (
+                (t_idx < cu_q_lens[num_seqs_valid])
+                & (t_idx >= q_start)
+                & (t_idx < q_end)
+                & (kv_len > 0)
+            )
+            q_pos = kv_len - q_len + (t_idx - q_start)
+            max_vis_p = min(k_pages, pages_per_seq)
+            num_vis_p = jnp.where(
+                valid_q & (q_pos >= 0), jnp.clip(q_pos // page_size + 1, 0, max_vis_p), 0
+            )
+            pcols = jnp.arange(k_pages, dtype=jnp.int32)[None, :]
+            return jnp.where(pcols < num_vis_p[:, None], pcols, -1).astype(jnp.int32)
+
+        return jax.lax.cond(
+            jnp.max(active_seq_lens) <= k_pages * page_size,
+            _early_exit_pages,
+            _run_full_page_topk,
+            None,
+        )
+
+    return _run_full_page_topk(None)
