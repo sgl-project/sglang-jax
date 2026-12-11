@@ -33,6 +33,11 @@ from sgl_jax.srt.kernels.dsa.sparse_mla_prefill_qblock import (
     paged_write_back,
     prefill_write_and_attend_ragged_qblock,
     prefill_write_and_attend_ragged_qblock_tsa,
+    prepare_paged_write_runs,
+)
+from sgl_jax.srt.kernels.dsa.sparse_mla_sc_gather import (
+    prepare_sc_gather_metadata,
+    sparse_mla_sc_token_gather_attention,
 )
 from sgl_jax.srt.kernels.dsa.streamindex_topk import (
     streamindex_page_topk,
@@ -40,6 +45,7 @@ from sgl_jax.srt.kernels.dsa.streamindex_topk import (
 )
 from sgl_jax.srt.kernels.mla.v2.kernel import mla_ragged_paged_attention
 from sgl_jax.srt.layers.attention.mla_backend import MLAAttentionBackend
+from sgl_jax.srt.utils.jax_utils import is_tpu_runtime
 from sgl_jax.srt.utils.profiling_utils import named_scope
 
 if TYPE_CHECKING:
@@ -156,6 +162,27 @@ _IDX_VERIFY_BATCHED_MAX_KV = int(os.environ.get("DSA_IDX_VERIFY_BATCHED_MAX_KV",
 # move ~71MB/device/layer/chunk — well under the attend time they unlock.
 _TSA_PREFILL = os.environ.get("DSA_TSA_PREFILL", "0") == "1"
 _TSA_PREFILL_QB = int(os.environ.get("DSA_TSA_PREFILL_QB", "16"))
+
+# Direct 4D paged_write_back for indexer key cache (eliminates 4D<->3D full-pool
+# relayout copies across all 21 full DSA layers). Default ON.
+_PALLAS_IDX_WRITE = os.environ.get("DSA_PALLAS_IDX_WRITE", "1") == "1"
+
+# Cache SC gather slot metadata across shared IndexShare layers (57/78),
+# paged_write_back run tables and fixed_stride_pages across full DSA layers.
+_SHARE_SPARSE_META = os.environ.get("DSA_SHARE_SPARSE_META", "1") == "1"
+
+# Token-level SparseCore KV gather + double-buffered TensorCore MLA attention.
+# DSA_SC_TOKEN_GATHER=1 enables both prefill and decode unless overridden
+# individually via DSA_PREFILL_SC_TOKEN_GATHER / DSA_DECODE_SC_TOKEN_GATHER.
+_SC_TOKEN_GATHER_DEFAULT = os.environ.get("DSA_SC_TOKEN_GATHER", "0") == "1"
+_PREFILL_SC_TOKEN_GATHER = (
+    os.environ.get("DSA_PREFILL_SC_TOKEN_GATHER", "1" if _SC_TOKEN_GATHER_DEFAULT else "0") == "1"
+)
+_DECODE_SC_TOKEN_GATHER = (
+    os.environ.get("DSA_DECODE_SC_TOKEN_GATHER", "1" if _SC_TOKEN_GATHER_DEFAULT else "0") == "1"
+)
+_INDEXER_PREFILL_TOKEN_QB = int(os.environ.get("DSA_INDEXER_PREFILL_TOKEN_QB", "128"))
+_INDEXER_PREFILL_TOKEN_BKVP = int(os.environ.get("DSA_INDEXER_PREFILL_TOKEN_BKVP", "16"))
 
 
 @register_pytree_node_class
@@ -281,6 +308,9 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             else layer.scaling
         )
         dpa = self.attention_data_partition_axis
+        new_kv_c, new_k_pe = self._prepare_kv_inputs(
+            new_kv_c, new_k_pe, kv_cache, token_to_kv_pool, dpa
+        )
         md = self.forward_metadata
 
         # ── dense short-circuit ────────────────────────────────────────────
@@ -311,6 +341,7 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
                 md,
                 compute_topk=is_decode,
                 compute_pages=is_decode,
+                forward_batch=forward_batch,
             )
             return o, DSAFusedCache(kv=kv_cache, idx=idx_cache, topk=topk, topk_pages=topk_pages)
 
@@ -352,6 +383,65 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
         # the per-query-token kernel handles uniformly.
         if not is_decode:
             if _PREFILL_SPARSE:
+                # Token-level SparseCore gather + double-buffered TensorCore MLA
+                # (skip only when an MTP step explicitly hands page-only reuse).
+                use_prefill_sc_gather = _PREFILL_SC_TOKEN_GATHER and not (
+                    is_full
+                    and dsa_topk_reuse
+                    and dsa_topk_in is None
+                    and dsa_topk_pages_in is not None
+                )
+                if use_prefill_sc_gather:
+                    reuse_tokens = is_full and dsa_topk_reuse and dsa_topk_in is not None
+                    if reuse_tokens and bool(
+                        getattr(forward_batch, "spec_kvshare_readonly", False)
+                    ):
+                        topk_tokens = None
+                    else:
+                        idx_cache, topk_tokens = self._maybe_index_prefill_tokens(
+                            is_full,
+                            q_idx,
+                            k_idx,
+                            idx_weights,
+                            idx_cache,
+                            dpa,
+                            md,
+                            compute_topk=not reuse_tokens,
+                            forward_batch=forward_batch,
+                        )
+                    topk_tokens_use = (
+                        topk_tokens if (is_full and not reuse_tokens) else dsa_topk_in
+                    )
+                    if topk_tokens_use is not None:
+                        use_tsa = _TSA_PREFILL and _tsa_eligible(
+                            q.shape[0], self._axis_size(dpa), self._axis_size("tensor")
+                        )
+                        o, kv_cache = self._run_sparse_sc_token_gather(
+                            q,
+                            q_rope,
+                            new_kv_c,
+                            new_k_pe,
+                            kv_cache,
+                            topk_tokens_use,
+                            sm_scale,
+                            dpa,
+                            md,
+                            forward_batch,
+                            use_tsa=use_tsa,
+                        )
+                        return o, DSAFusedCache(
+                            kv=kv_cache,
+                            idx=idx_cache,
+                            topk=topk_tokens if (is_full and not reuse_tokens) else None,
+                            topk_pages=None,
+                        )
+                    o, kv_cache = self._run_dense(
+                        q, q_rope, new_kv_c, new_k_pe, kv_cache, sm_scale, layer, dpa, md
+                    )
+                    return o, DSAFusedCache(
+                        kv=kv_cache, idx=idx_cache, topk=None, topk_pages=None
+                    )
+
                 reuse_pages = is_full and dsa_topk_reuse and dsa_topk_pages_in is not None
                 if reuse_pages and bool(getattr(forward_batch, "spec_kvshare_readonly", False)):
                     topk_pages = None  # KVShare: no indexer-key write for draft steps >= 1
@@ -365,6 +455,7 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
                         dpa,
                         md,
                         compute_pages=not reuse_pages,
+                        forward_batch=forward_batch,
                     )
                 # Page selection for the sparse-prefill attend. A FULL (indexer)
                 # layer just produced [T, k_pages] page-topk; a SHARED layer gets
@@ -424,10 +515,12 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
                 md,
                 compute_topk=False,
                 compute_pages=False,
+                forward_batch=forward_batch,
             )
             return o, DSAFusedCache(kv=kv_cache, idx=idx_cache, topk=None, topk_pages=None)
 
         # ── indexer top-k (full) or reuse (shared / MTP IndexShare) ────────
+        use_decode_sc_gather = _DECODE_SC_TOKEN_GATHER and _PAGE_TOPK_BUDGET == 0
         reuse_topk = is_full and dsa_topk_reuse and dsa_topk_in is not None
         idx_cache, topk, topk_pages = self._maybe_index(
             is_full,
@@ -438,7 +531,8 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             dpa,
             md,
             compute_topk=not reuse_topk,
-            compute_pages=not reuse_topk,
+            compute_pages=(not reuse_topk) and (not use_decode_sc_gather),
+            forward_batch=forward_batch,
         )
         if not is_full or reuse_topk:
             assert (
@@ -451,6 +545,26 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             topk_pages_use = topk_pages
 
         # ── sparse MLA over top-k ─────────────────────────────────────────
+        if use_decode_sc_gather:
+            o, kv_cache = self._run_sparse_sc_token_gather(
+                q,
+                q_rope,
+                new_kv_c,
+                new_k_pe,
+                kv_cache,
+                topk_use,
+                sm_scale,
+                dpa,
+                md,
+                forward_batch,
+            )
+            return o, DSAFusedCache(
+                kv=kv_cache,
+                idx=idx_cache,
+                topk=topk if (is_full and not reuse_topk) else None,
+                topk_pages=None,
+            )
+
         o, kv_cache = self._run_sparse(
             q, q_rope, new_kv_c, new_k_pe, kv_cache, topk_use, topk_pages_use, sm_scale, dpa, md
         )
@@ -465,6 +579,178 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
     # internals
     # ────────────────────────────────────────────────────────────────────────
 
+    def _axis_size(self, axis: str) -> int:
+        if self.mesh is not None and axis in self.mesh.axis_names:
+            return int(self.mesh.shape[axis])
+        return 1
+
+    @staticmethod
+    def _prepare_kv_inputs(new_kv_c, new_k_pe, kv_cache, token_to_kv_pool, dpa: str):
+        new_k_pe = jax.sharding.reshard(new_k_pe, P(dpa, None))
+        kv_elem_dtype = (
+            getattr(token_to_kv_pool, "dtype", kv_cache.dtype)
+            if kv_cache.dtype == jnp.uint32
+            else kv_cache.dtype
+        )
+        if new_kv_c.dtype != kv_elem_dtype:
+            new_kv_c = new_kv_c.astype(kv_elem_dtype)
+        if new_k_pe.dtype != kv_elem_dtype:
+            new_k_pe = new_k_pe.astype(kv_elem_dtype)
+        return new_kv_c, new_k_pe
+
+    def _spec_token_slots_sharded(self, md, num_tokens: int, dpa):
+        """Compute ``_spec_token_slots`` once per forward pass instead of 78 times."""
+        page_size = self.page_size
+        t_local = num_tokens // self._axis_size(dpa)
+        in_specs = (P(dpa), P(dpa), P(dpa), P(dpa))
+        out_specs = P(dpa)
+
+        def _run(sl_, cuq_, cukv_, pi_):
+            return _spec_token_slots(sl_, cuq_, cukv_, pi_, t_local, page_size)
+
+        return jax.shard_map(_run, in_specs=in_specs, out_specs=out_specs, check_vma=False)(
+            md.seq_lens, md.cu_q_lens, md.cu_kv_lens, md.page_indices
+        )
+
+    def _fixed_stride_pages_sharded(self, md, dpa):
+        """Compute ``_fixed_stride_pages`` once per forward pass instead of 21 times."""
+        page_size = self.page_size
+        in_specs = (P(dpa), P(dpa), P(dpa))
+        out_specs = P(dpa)
+
+        def _run(sl_, cukv_, pi_):
+            pages_per_seq = pi_.shape[0] // sl_.shape[0]
+            return _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq)
+
+        return jax.shard_map(_run, in_specs=in_specs, out_specs=out_specs, check_vma=False)(
+            md.seq_lens, md.cu_kv_lens, md.page_indices
+        )
+
+    def _resolve_write_loc(
+        self, forward_batch, md, num_tokens: int, dpa: str
+    ) -> tuple[jax.Array | None, bool]:
+        """Return ``(loc [num_tokens], readonly)`` cached per forward step."""
+        if forward_batch is None:
+            return None, False
+        readonly = bool(getattr(forward_batch, "spec_kvshare_readonly", False))
+        if readonly:
+            return None, True
+        mode = getattr(forward_batch, "forward_mode", None)
+        raw_loc = getattr(forward_batch, "out_cache_loc", None)
+        if (
+            mode is not None
+            and not mode.is_decode()
+            and not mode.is_target_verify()
+            and not mode.is_draft_extend()
+            and raw_loc is not None
+            and raw_loc.shape[0] == num_tokens
+        ):
+            return raw_loc.astype(jnp.int32), False
+        loc_key = (
+            id(md.seq_lens),
+            id(md.page_indices),
+            id(md.cu_q_lens),
+            id(md.cu_kv_lens),
+            int(num_tokens),
+        )
+        cached = getattr(forward_batch, "_sc_write_loc_cache", None)
+        if cached is not None and cached[0] == loc_key:
+            return cached[1], False
+        loc = self._spec_token_slots_sharded(md, num_tokens, dpa)
+        try:
+            forward_batch._sc_write_loc_cache = (loc_key, loc)
+        except Exception:
+            pass
+        return loc, False
+
+    def _resolve_fixed_stride_pages(self, forward_batch, md, dpa: str) -> jax.Array | None:
+        """Cache ``_fixed_stride_pages`` once per forward step across all 21 full layers."""
+        if forward_batch is None or not _SHARE_SPARSE_META:
+            return None
+        fpi_key = (id(md.seq_lens), id(md.page_indices), id(md.cu_kv_lens), dpa)
+        cached = getattr(forward_batch, "_fixed_pi_cache", None)
+        if cached is not None and cached[0] == fpi_key:
+            return cached[1]
+        fixed_pi = self._fixed_stride_pages_sharded(md, dpa)
+        try:
+            forward_batch._fixed_pi_cache = (fpi_key, fixed_pi)
+        except Exception:
+            pass
+        return fixed_pi
+
+    def _resolve_idx_write_runs(self, forward_batch, loc, idx_cache, dpa: str):
+        """Precompute ``prepare_paged_write_runs`` once per step across all 21 full layers."""
+        if (
+            forward_batch is None
+            or loc is None
+            or idx_cache is None
+            or not _PALLAS_IDX_WRITE
+            or not _SHARE_SPARSE_META
+        ):
+            return None
+        t_local = loc.shape[0] // self._axis_size(dpa)
+        if t_local <= 256:
+            return None
+        page_size = idx_cache.shape[1] * idx_cache.shape[2]
+        pk = idx_cache.shape[2]
+        runs_key = (id(loc), int(t_local), int(pk), int(page_size))
+        cached = getattr(forward_batch, "_idx_write_runs_cache", None)
+        if cached is not None and cached[0] == runs_key:
+            return cached[1]
+
+        def _build_runs(loc_):
+            return prepare_paged_write_runs(
+                loc_,
+                num_rows=t_local,
+                kv_packing=pk,
+                page_size=page_size,
+            )
+
+        runs = jax.shard_map(
+            _build_runs,
+            in_specs=(P(dpa),),
+            out_specs=(P(dpa, None), P(dpa), P(dpa)),
+            check_vma=False,
+        )(loc)
+        try:
+            forward_batch._idx_write_runs_cache = (runs_key, runs)
+        except Exception:
+            pass
+        return runs
+
+    def _write_idx_4d(
+        self, cache_, k_, seq_lens_, pi_, cuq_, cukv_, dpa, loc_=None, write_runs_=None
+    ):
+        """Write ``k_`` directly into 4D ``cache_`` without 4D<->3D full-pool relayout."""
+        page_size = cache_.shape[1] * cache_.shape[2]
+        idx_dim = cache_.shape[3]
+        pages_per_seq = pi_.shape[0] // seq_lens_.shape[0]
+        if not _PALLAS_IDX_WRITE:
+            cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
+            cache3d = _scatter_paged(cache3d, k_, seq_lens_, pi_, cuq_, cukv_, pages_per_seq)
+            return cache3d.reshape(cache_.shape), seq_lens_
+
+        num_rows = k_.shape[0]
+        use_interpret = not is_tpu_runtime(self.mesh)
+        slots = (
+            loc_
+            if loc_ is not None
+            else _spec_token_slots(seq_lens_, cuq_, cukv_, pi_, num_rows, page_size)
+        )
+        k_write = k_.astype(cache_.dtype)
+        if k_write.shape[-1] < idx_dim:
+            k_write = jnp.pad(k_write, ((0, 0), (0, idx_dim - k_write.shape[-1])))
+        cache_ = paged_write_back(
+            cache_,
+            k_write,
+            slots.astype(jnp.int32),
+            page_size=page_size,
+            interpret=use_interpret,
+            small_rows_scatter=(num_rows <= 256),
+            precomputed_write_runs=write_runs_,
+        )
+        return cache_, seq_lens_
+
     def _maybe_index(
         self,
         is_full,
@@ -477,6 +763,7 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
         *,
         compute_topk=True,
         compute_pages=False,
+        forward_batch=None,
     ):
         """On full layers: write k_idx into paged indexer cache, compute top-k
         (and, when ``compute_pages``, the unique-page list for IndexShare).
@@ -486,6 +773,13 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
         during chunked prefill we only need the k_idx cache write."""
         if not is_full or q_idx is None:
             return idx_cache, None, None
+
+        loc, readonly = self._resolve_write_loc(forward_batch, md, k_idx.shape[0], dpa)
+        fixed_pi = (
+            self._resolve_fixed_stride_pages(forward_batch, md, dpa)
+            if (compute_topk and (_INDEXER_KERNEL or _INDEXER_KERNEL_PREFILL))
+            else None
+        )
 
         in_specs = (
             P(dpa, None, None),  # q_idx    [T, H_idx, D_idx] — replicated: softmax needs all heads
@@ -498,42 +792,94 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             P(dpa),  # cu_kv_lens
             P(dpa),  # distribution
         )
+        args = [
+            q_idx,
+            k_idx,
+            idx_weights,
+            idx_cache,
+            md.seq_lens,
+            md.page_indices,
+            md.cu_q_lens,
+            md.cu_kv_lens,
+            md.distribution,
+        ]
+        has_loc = (not readonly) and (loc is not None)
+        has_fpi = fixed_pi is not None
+        if has_loc:
+            in_specs = in_specs + (P(dpa),)
+            args.append(loc)
+        if has_fpi:
+            in_specs = in_specs + (P(dpa),)
+            args.append(fixed_pi)
         out_specs = (P(dpa, None, None, None), P(dpa, None), P(dpa, None))
 
-        def _run(q_, k_, w_, cache_, seq_lens_, pi_, cuq_, cukv_, dist_):
+        def _run(q_, k_, w_, cache_, seq_lens_, pi_, cuq_, cukv_, dist_, *extra):
             page_size = cache_.shape[1] * cache_.shape[2]
             idx_dim = cache_.shape[3]
             pages_per_seq = pi_.shape[0] // seq_lens_.shape[0]
-            cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
-            cache3d = _scatter_paged(cache3d, k_, seq_lens_, pi_, cuq_, cukv_, pages_per_seq)
+            extra_idx = 0
+            loc_ = None
+            if has_loc:
+                loc_ = extra[extra_idx]
+                extra_idx += 1
+            fpi_ = extra[extra_idx] if has_fpi else None
+            if not readonly:
+                cache_, seq_lens_ = self._write_idx_4d(
+                    cache_, k_, seq_lens_, pi_, cuq_, cukv_, dpa, loc_=loc_
+                )
             if compute_topk and _PAGE_TOPK_BUDGET > 0:
                 # Page-scoring path: budget pages picked directly by max-pooled
                 # page score; token-level topk is not materialized (sparse MLA
                 # attends whole pages via topk_pages, so it never reads it).
                 topk = jnp.full((q_.shape[0], 1), -1, jnp.int32)
-                topk_pages = streamindex_page_topk_ref(
-                    q_,
-                    w_,
-                    cache3d,
-                    seq_lens_,
-                    pi_,
-                    cuq_,
-                    cukv_,
-                    dist_,
-                    k_pages=min(_PAGE_TOPK_BUDGET, pages_per_seq),
-                    pages_per_seq=pages_per_seq,
-                    # compute_topk is decode-only: T == num_seqs, token i
-                    # belongs to seq i — enables the O(S * max_kv) fast path.
-                    one_token_per_seq=True,
+                k_eff = min(_PAGE_TOPK_BUDGET, pages_per_seq)
+                if (_INDEXER_KERNEL_PREFILL or _INDEXER_KERNEL) and is_tpu_runtime(self.mesh):
+                    fpi_use = (
+                        fpi_
+                        if fpi_ is not None
+                        else _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq)
+                    )
+                    topk_pages = streamindex_page_topk(
+                        q_,
+                        w_,
+                        cache_,
+                        seq_lens_,
+                        fpi_use,
+                        cuq_,
+                        dist_[2],
+                        k_pages=k_eff,
+                        num_queries_per_block=1,
+                    )
+                else:
+                    cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
+                    topk_pages = streamindex_page_topk_ref(
+                        q_,
+                        w_,
+                        cache3d,
+                        seq_lens_,
+                        pi_,
+                        cuq_,
+                        cukv_,
+                        dist_,
+                        k_pages=k_eff,
+                        pages_per_seq=pages_per_seq,
+                        # compute_topk is decode-only: T == num_seqs, token i
+                        # belongs to seq i — enables the O(S * max_kv) fast path.
+                        one_token_per_seq=True,
+                    )
+                return cache_, topk, topk_pages
+            if compute_topk and _INDEXER_KERNEL and is_tpu_runtime(self.mesh):
+                fpi_use = (
+                    fpi_
+                    if fpi_ is not None
+                    else _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq)
                 )
-                return cache3d.reshape(cache_.shape), topk, topk_pages
-            if compute_topk and _INDEXER_KERNEL:
                 topk = streamindex_topk(
                     q_,
                     w_,
-                    cache3d.reshape(cache_.shape),
+                    cache_,
                     seq_lens_,
-                    _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq),
+                    fpi_use,
                     cuq_,
                     dist_,
                     k=self.index_topk,
@@ -541,8 +887,10 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
                     compression_ratio=1,
                     num_kv_pages_per_block=_INDEXER_KERNEL_KV_PAGES_PER_BLOCK,
                     num_queries_per_block=1,
+                    decode_only=True,
                 )
             elif compute_topk:
+                cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
                 topk = streamindex_topk_ref(
                     q_,
                     w_,
@@ -569,21 +917,11 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
                 )
             else:
                 topk_pages = jnp.full((topk.shape[0], 1), -1, jnp.int32)
-            return cache3d.reshape(cache_.shape), topk, topk_pages
+            return cache_, topk, topk_pages
 
         idx_cache, topk, topk_pages = jax.shard_map(
             _run, in_specs=in_specs, out_specs=out_specs, check_vma=False
-        )(
-            q_idx,
-            k_idx,
-            idx_weights,
-            idx_cache,
-            md.seq_lens,
-            md.page_indices,
-            md.cu_q_lens,
-            md.cu_kv_lens,
-            md.distribution,
-        )
+        )(*args)
         return idx_cache, topk, (topk_pages if compute_pages else None)
 
     def _run_sparse(
@@ -682,26 +1020,20 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
         compute_pages=True,
         num_queries_per_block=None,
         q_group=None,
+        forward_batch=None,
     ):
-        """Prefill page-topk: scatter ``k_idx`` into the paged indexer cache and,
-        on full layers, compute per-query **causal** page-level top-k via the
-        general (non-decode, ``one_token_per_seq=False``) indexer path.
-
-        ``compute_pages=False`` (MTP IndexShare reuse steps) only performs the
-        indexer-key cache write and returns ``topk_pages=None``.
-
-        ``q_group`` (spec verify: draft tokens per request, every valid request
-        has exactly that many query rows) enables the opt-in batched grouped
-        page-topk, see ``_IDX_VERIFY_BATCHED``.
-
-        Returns ``(idx_cache, topk_pages)`` where ``topk_pages`` is ``[T, k_pages]``
-        seq-local page ids (-1 padded) — exactly the sparse kernel's per-query
-        unit ids at ``read_block == page_size``. ``topk_pages`` is ``None`` on
-        shared layers / when no indexer is wired (caller reuses the threaded one).
-        """
+        """Prefill page-topk: write ``k_idx`` directly in 4D and, on full
+        layers, compute per-query **causal** page-level top-k via the general
+        (non-decode, ``one_token_per_seq=False``) indexer path."""
         if not is_full or q_idx is None:
             return idx_cache, None
         k_pages = (self.index_topk + self.page_size - 1) // self.page_size
+        loc, readonly = self._resolve_write_loc(forward_batch, md, k_idx.shape[0], dpa)
+        fixed_pi = (
+            self._resolve_fixed_stride_pages(forward_batch, md, dpa)
+            if (compute_pages and _INDEXER_KERNEL_PREFILL and is_tpu_runtime(self.mesh))
+            else None
+        )
         in_specs = (
             P(dpa, None, None),  # q_idx    [T, H_idx, D_idx] replicated
             P(dpa, None),  # k_idx    [T, D_idx]
@@ -713,18 +1045,44 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             P(dpa),  # cu_kv_lens
             P(dpa),  # distribution
         )
+        args = [
+            q_idx,
+            k_idx,
+            idx_weights,
+            idx_cache,
+            md.seq_lens,
+            md.page_indices,
+            md.cu_q_lens,
+            md.cu_kv_lens,
+            md.distribution,
+        ]
+        has_loc = (not readonly) and (loc is not None)
+        has_fpi = fixed_pi is not None
+        if has_loc:
+            in_specs = in_specs + (P(dpa),)
+            args.append(loc)
+        if has_fpi:
+            in_specs = in_specs + (P(dpa),)
+            args.append(fixed_pi)
         out_specs = (P(dpa, None, None, None), P(dpa, None))
 
-        def _run(q_, k_, w_, cache_, seq_lens_, pi_, cuq_, cukv_, dist_):
+        def _run(q_, k_, w_, cache_, seq_lens_, pi_, cuq_, cukv_, dist_, *extra):
             page_size = cache_.shape[1] * cache_.shape[2]
             idx_dim = cache_.shape[3]
             pages_per_seq = pi_.shape[0] // seq_lens_.shape[0]
-            cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
-            cache3d = _scatter_paged(cache3d, k_, seq_lens_, pi_, cuq_, cukv_, pages_per_seq)
-            if not compute_pages:
-                return cache3d.reshape(cache_.shape), jnp.full(
-                    (q_.shape[0], k_pages), -1, jnp.int32
+            extra_idx = 0
+            loc_ = None
+            if has_loc:
+                loc_ = extra[extra_idx]
+                extra_idx += 1
+            fpi_ = extra[extra_idx] if has_fpi else None
+            if not readonly:
+                cache_, seq_lens_ = self._write_idx_4d(
+                    cache_, k_, seq_lens_, pi_, cuq_, cukv_, dpa, loc_=loc_
                 )
+            if not compute_pages:
+                return cache_, jnp.full((q_.shape[0], k_pages), -1, jnp.int32)
+            cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
             topk_pages = _prefill_page_topk(
                 q_,
                 w_,
@@ -739,12 +1097,59 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
                 num_queries_per_block=num_queries_per_block,
                 q_group=q_group,
                 kernel_cache_shape=cache_.shape,
+                precomputed_fixed_pi=fpi_,
             )
-            return cache3d.reshape(cache_.shape), topk_pages
+            return cache_, topk_pages
 
         idx_cache, topk_pages = jax.shard_map(
             _run, in_specs=in_specs, out_specs=out_specs, check_vma=False
-        )(
+        )(*args)
+        if not compute_pages:
+            return idx_cache, None
+        return idx_cache, topk_pages
+
+    def _maybe_index_prefill_tokens(
+        self,
+        is_full,
+        q_idx,
+        k_idx,
+        idx_weights,
+        idx_cache,
+        dpa,
+        md,
+        *,
+        compute_topk=True,
+        forward_batch=None,
+    ):
+        """Prefill token-topk: write ``k_idx`` in 4D and compute causal ``[T, index_topk]``."""
+        if not is_full or q_idx is None:
+            return idx_cache, None
+
+        loc, readonly = self._resolve_write_loc(forward_batch, md, k_idx.shape[0], dpa)
+        idx_runs = (
+            None
+            if readonly
+            else self._resolve_idx_write_runs(forward_batch, loc, idx_cache, dpa)
+        )
+        use_kernel = (_INDEXER_KERNEL or _INDEXER_KERNEL_PREFILL) and is_tpu_runtime(self.mesh)
+        fixed_pi = (
+            self._resolve_fixed_stride_pages(forward_batch, md, dpa)
+            if (compute_topk and use_kernel)
+            else None
+        )
+
+        in_specs = (
+            P(dpa, None, None),  # q_idx   [T, H_idx, D_idx]
+            P(dpa, None),  # k_idx   [T, D_idx]
+            P(dpa, None),  # weights [T, H_idx]
+            P(dpa, None, None, None),  # idx_cache 4D
+            P(dpa),  # seq_lens
+            P(dpa),  # page_indices
+            P(dpa),  # cu_q_lens
+            P(dpa),  # cu_kv_lens
+            P(dpa),  # distribution
+        )
+        args = [
             q_idx,
             k_idx,
             idx_weights,
@@ -754,10 +1159,296 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             md.cu_q_lens,
             md.cu_kv_lens,
             md.distribution,
-        )
-        if not compute_pages:
+        ]
+        has_loc = (not readonly) and (loc is not None)
+        has_fpi = fixed_pi is not None
+        has_runs = idx_runs is not None
+        if has_loc:
+            in_specs = in_specs + (P(dpa),)
+            args.append(loc)
+        if has_fpi:
+            in_specs = in_specs + (P(dpa),)
+            args.append(fixed_pi)
+        if has_runs:
+            in_specs = in_specs + (P(dpa, None), P(dpa), P(dpa))
+            args.extend(idx_runs)
+        out_specs = (P(dpa, None, None, None), P(dpa, None))
+
+        def _run(q_, k_, w_, cache_, seq_lens_, pi_, cuq_, cukv_, dist_, *extra):
+            page_size = cache_.shape[1] * cache_.shape[2]
+            idx_dim = cache_.shape[3]
+            pages_per_seq = pi_.shape[0] // seq_lens_.shape[0]
+            extra_idx = 0
+            loc_ = None
+            if has_loc:
+                loc_ = extra[extra_idx]
+                extra_idx += 1
+            fpi_ = None
+            if has_fpi:
+                fpi_ = extra[extra_idx]
+                extra_idx += 1
+            runs_ = None
+            if has_runs:
+                runs_ = (extra[extra_idx], extra[extra_idx + 1], extra[extra_idx + 2])
+                extra_idx += 3
+            if not readonly:
+                cache_, seq_lens_ = self._write_idx_4d(
+                    cache_,
+                    k_,
+                    seq_lens_,
+                    pi_,
+                    cuq_,
+                    cukv_,
+                    dpa,
+                    loc_=loc_,
+                    write_runs_=runs_,
+                )
+            if not compute_topk:
+                return cache_, jnp.full((q_.shape[0], 1), -1, jnp.int32)
+            if use_kernel:
+                fpi_use = (
+                    fpi_
+                    if fpi_ is not None
+                    else _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq)
+                )
+                bq = min(_INDEXER_PREFILL_TOKEN_QB, max(1, q_.shape[0]))
+                topk = streamindex_topk(
+                    q_,
+                    w_,
+                    cache_,
+                    seq_lens_,
+                    fpi_use,
+                    cuq_,
+                    dist_,
+                    k=self.index_topk,
+                    compression_ratio=1,
+                    num_kv_pages_per_block=_INDEXER_PREFILL_TOKEN_BKVP,
+                    num_queries_per_block=bq,
+                    prefill_only=True,
+                )
+            else:
+                cache3d = cache_.reshape(cache_.shape[0], page_size, idx_dim)
+                topk = streamindex_topk_ref(
+                    q_,
+                    w_,
+                    cache3d,
+                    seq_lens_,
+                    pi_,
+                    cuq_,
+                    cukv_,
+                    dist_,
+                    k=self.index_topk,
+                    pages_per_seq=pages_per_seq,
+                    one_token_per_seq=False,
+                )
+            return cache_, topk
+
+        idx_cache, topk = jax.shard_map(
+            _run, in_specs=in_specs, out_specs=out_specs, check_vma=False
+        )(*args)
+        if not compute_topk:
             return idx_cache, None
-        return idx_cache, topk_pages
+        return idx_cache, topk
+
+    def _resolve_sc_gather_meta(
+        self, forward_batch, topk_tokens, md, cache, ql, dpa: str, *, use_tsa: bool
+    ):
+        """Cache ``prepare_sc_gather_metadata`` per step across shared IndexShare layers."""
+        if forward_batch is None or not _SHARE_SPARSE_META:
+            return None
+        meta_key = (
+            id(topk_tokens),
+            id(md.seq_lens),
+            id(md.page_indices),
+            id(md.cu_q_lens),
+            id(md.cu_kv_lens),
+            int(cache.shape[0]),
+            int(ql.shape[0]),
+            bool(use_tsa),
+        )
+        cached_meta = getattr(forward_batch, "_sc_gather_meta_cache", None)
+        if cached_meta is not None and cached_meta[0] == meta_key:
+            return cached_meta[1]
+
+        dp_sz = self._axis_size(dpa)
+        num_cache_pages_local = cache.shape[0] // dp_sz
+        page_size = self.page_size
+        if use_tsa:
+            t_local = (ql.shape[0] // dp_sz) // self._axis_size("tensor")
+
+            def _prep_meta(topk_, sl_, pi_, cuq_, cukv_):
+                off = jax.lax.axis_index("tensor") * t_local
+                topk_loc = jax.lax.dynamic_slice_in_dim(topk_, off, t_local, axis=0)
+                vkvl, phys_idx, tok_end = prepare_sc_gather_metadata(
+                    topk_loc,
+                    sl_,
+                    pi_,
+                    cuq_,
+                    cukv_,
+                    page_size=page_size,
+                    total_num_pages=num_cache_pages_local,
+                    q_token_offset=off,
+                )
+                return vkvl[None, :], phys_idx[None, :, :], tok_end.reshape(1, 1)
+
+            meta_specs = (P(dpa, "tensor"), P(dpa, "tensor", None), P(dpa, "tensor"))
+        else:
+
+            def _prep_meta(topk_, sl_, pi_, cuq_, cukv_):
+                vkvl, phys_idx, tok_end = prepare_sc_gather_metadata(
+                    topk_,
+                    sl_,
+                    pi_,
+                    cuq_,
+                    cukv_,
+                    page_size=page_size,
+                    total_num_pages=num_cache_pages_local,
+                )
+                return vkvl, phys_idx, tok_end.reshape(1)
+
+            meta_specs = (P(dpa), P(dpa, None), P(dpa))
+
+        precomputed_meta = jax.shard_map(
+            _prep_meta,
+            in_specs=(P(dpa, None), P(dpa), P(dpa), P(dpa), P(dpa)),
+            out_specs=meta_specs,
+            check_vma=False,
+        )(topk_tokens, md.seq_lens, md.page_indices, md.cu_q_lens, md.cu_kv_lens)
+        try:
+            forward_batch._sc_gather_meta_cache = (meta_key, precomputed_meta)
+        except Exception:
+            pass
+        return precomputed_meta
+
+    def _run_sparse_sc_token_gather(
+        self,
+        ql,
+        qpe,
+        kvc,
+        kpe,
+        cache,
+        topk_tokens,
+        sm_scale,
+        dpa,
+        md,
+        forward_batch=None,
+        *,
+        use_tsa: bool = False,
+    ):
+        """Token-level SparseCore KV gather + double-buffered TensorCore MLA (prefill & decode)."""
+        page_size = self.page_size
+        kv_lora_rank = self.kv_lora_rank
+        sm = float(sm_scale)
+        tp_size = self._axis_size("tensor") if use_tsa else 1
+        loc, readonly = self._resolve_write_loc(forward_batch, md, kvc.shape[0], dpa)
+        precomputed_meta = self._resolve_sc_gather_meta(
+            forward_batch, topk_tokens, md, cache, ql, dpa, use_tsa=use_tsa
+        )
+
+        cache_spec = P(dpa, *([None] * (cache.ndim - 1)))
+        has_loc = (not readonly) and (loc is not None)
+        has_meta = precomputed_meta is not None
+        in_specs = (
+            P(dpa, "tensor", None),  # ql
+            P(dpa, "tensor", None),  # qpe
+            P(dpa, None),  # kvc
+            P(dpa, None),  # kpe
+            cache_spec,  # cache
+            P(dpa),  # seq_lens
+            P(dpa),  # cu_q_lens
+            P(dpa),  # cu_kv_lens
+            P(dpa),  # page_indices
+        )
+        args = [ql, qpe, kvc, kpe, cache, md.seq_lens, md.cu_q_lens, md.cu_kv_lens, md.page_indices]
+        if has_meta:
+            meta_specs = (
+                (P(dpa, "tensor"), P(dpa, "tensor", None), P(dpa, "tensor"))
+                if use_tsa
+                else (P(dpa), P(dpa, None), P(dpa))
+            )
+            in_specs = in_specs + meta_specs
+            args.extend(precomputed_meta)
+        else:
+            in_specs = in_specs + (P(dpa, None),)
+            args.append(topk_tokens)
+        if has_loc:
+            in_specs = in_specs + (P(dpa),)
+            args.append(loc)
+        out_specs = (P(dpa, "tensor", None), cache_spec)
+
+        def _run(ql_, qpe_, kvc_, kpe_, cache_, sl_, cuq_, cukv_, pi_, *extra):
+            if has_meta:
+                vkvl_, phys_idx_, tend_ = extra[0], extra[1], extra[2]
+                loc_arg = extra[3] if has_loc else None
+                vkvl, phys_idx, tok_end = (
+                    (vkvl_[0], phys_idx_[0], tend_[0, 0])
+                    if use_tsa
+                    else (vkvl_, phys_idx_, tend_[0])
+                )
+            else:
+                topk_ = extra[0]
+                loc_arg = extra[1] if has_loc else None
+                if use_tsa:
+                    t_local = ql_.shape[0] // tp_size
+                    off = jax.lax.axis_index("tensor") * t_local
+                    topk_loc = jax.lax.dynamic_slice_in_dim(topk_, off, t_local, axis=0)
+                    vkvl, phys_idx, tok_end = prepare_sc_gather_metadata(
+                        topk_loc,
+                        sl_,
+                        pi_,
+                        cuq_,
+                        cukv_,
+                        page_size=page_size,
+                        total_num_pages=cache_.shape[0],
+                        q_token_offset=off,
+                    )
+                else:
+                    vkvl, phys_idx, tok_end = prepare_sc_gather_metadata(
+                        topk_,
+                        sl_,
+                        pi_,
+                        cuq_,
+                        cukv_,
+                        page_size=page_size,
+                        total_num_pages=cache_.shape[0],
+                    )
+
+            if readonly:
+                loc_ = None
+            elif loc_arg is not None:
+                loc_ = loc_arg
+            else:
+                loc_ = _spec_token_slots(sl_, cuq_, cukv_, pi_, kvc_.shape[0], page_size)
+
+            if use_tsa:
+                ql_in = jax.lax.all_to_all(ql_, "tensor", split_axis=0, concat_axis=1, tiled=True)
+                qpe_in = jax.lax.all_to_all(
+                    qpe_, "tensor", split_axis=0, concat_axis=1, tiled=True
+                )
+            else:
+                ql_in, qpe_in = ql_, qpe_
+
+            o, cache_new = sparse_mla_sc_token_gather_attention(
+                ql_in,
+                qpe_in,
+                None if readonly else kvc_,
+                None if readonly else kpe_,
+                cache_,
+                loc_,
+                vkvl,
+                phys_idx,
+                tok_end,
+                page_size=page_size,
+                kv_lora_rank=kv_lora_rank,
+                sm_scale=sm,
+                vmem_limit_bytes=self.vmem_limit_bytes,
+            )
+            o = o.astype(ql_.dtype)
+            if use_tsa:
+                o = jax.lax.all_to_all(o, "tensor", split_axis=1, concat_axis=0, tiled=True)
+            return o, cache_new
+
+        return jax.shard_map(_run, in_specs=in_specs, out_specs=out_specs, check_vma=False)(*args)
 
     def _spec_metadata_as_decode(self, md, num_tokens: int, dpa):
         """Pseudo-decode metadata for a spec batch (rank-local build, P(dpa) out)."""
@@ -1338,6 +2029,7 @@ def _prefill_page_topk(
     num_queries_per_block,
     q_group,
     kernel_cache_shape: tuple[int, ...] | None = None,
+    precomputed_fixed_pi: jax.Array | None = None,
 ):
     """Per-query causal page-topk over ``cache3d`` [P, page_size, D] for one
     shard of a prefill-form batch; ``i32[T, k_pages]`` (-1 padded).
@@ -1376,17 +2068,17 @@ def _prefill_page_topk(
         # kernel's per-seq grid over [0, N) matches the ref's masked
         # full-batch loop exactly; padded seqs stay -1 on both paths.
         assert kernel_cache_shape is not None, "kernel path needs the paged 4-D cache shape"
+        fpi_use = (
+            precomputed_fixed_pi
+            if precomputed_fixed_pi is not None
+            else _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq)
+        )
         topk_pages = streamindex_page_topk(
             q_,
             w_,
             cache3d.reshape(kernel_cache_shape),
             seq_lens_,
-            # the kernel indexes page_indices[seq_id * pages_per_seq + p]
-            # (fixed stride), but sglang packs seq i's pages at
-            # cu_kv_lens[i]//page_size (variable stride) — repack, same
-            # as the decode call site, or a multi-request EXTEND batch
-            # with unequal lengths reads another sequence's pages.
-            _fixed_stride_pages(pi_, cukv_, page_size, pages_per_seq),
+            fpi_use,
             cuq_,
             dist_[2],
             k_pages=k_eff,

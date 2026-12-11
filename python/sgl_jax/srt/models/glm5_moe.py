@@ -1,5 +1,6 @@
 import logging
-from functools import partial
+import os
+from functools import cache, partial
 from typing import Any
 
 import jax
@@ -16,7 +17,11 @@ from sgl_jax.srt.eplb.expert_location import ExpertLocationMetadata
 from sgl_jax.srt.kernels.fused_mlp import apply_fused_mlp_with_padding
 from sgl_jax.srt.layers.embeddings import Embed, ParallelLMHead, RotaryEmbedding
 from sgl_jax.srt.layers.layernorm import RMSNorm
-from sgl_jax.srt.layers.linear import LinearBase, prepad_replicated_quantized_linears
+from sgl_jax.srt.layers.linear import (
+    LinearBase,
+    QuantizedLinear,
+    prepad_replicated_quantized_linears,
+)
 from sgl_jax.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sgl_jax.srt.layers.moe import (
     EPMoE,
@@ -97,7 +102,24 @@ class GlmNorm(nnx.Module):
         return normalized * self.weight.value + self.bias.value
 
 
+@cache
+def _build_hadamard_np(n: int) -> np.ndarray:
+    if n <= 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"Hadamard size must be a positive power of 2, got {n}")
+    if n == 1:
+        return np.array([[1.0]], dtype=np.float32)
+    h = _build_hadamard_np(n // 2)
+    return np.block([[h, h], [h, -h]])
+
+
+@cache
+def _get_scaled_hadamard_np(n: int) -> np.ndarray:
+    return _build_hadamard_np(n) * (n**-0.5)
+
+
 def get_hadamard_matrix(n):
+    if isinstance(n, int) and n > 0 and (n & (n - 1)) == 0:
+        return jnp.asarray(_build_hadamard_np(n))
     if n == 1:
         return jnp.array([[1.0]])
     h = get_hadamard_matrix(n // 2)
@@ -148,6 +170,67 @@ class GlmDsaIndexer(nnx.Module):
             mesh=mesh,
             scope_name="weights_proj",
         )
+        self.wk_weights_proj = nnx.data(None) if hasattr(nnx, "data") else None
+
+    def fuse_wk_weights_proj(self, drop_originals: bool = True) -> bool:
+        """Fuse standalone BF16 ``wk`` + ``weights_proj`` into one ``LinearBase``."""
+        if os.environ.get("DSA_FUSED_WK_WEIGHTS", "1") == "0" or self.wk_weights_proj is not None:
+            return False
+        if self.wk is None or self.weights_proj is None:
+            return False
+        if isinstance(self.wk, QuantizedLinear) or isinstance(self.weights_proj, QuantizedLinear):
+            return False
+        if (
+            getattr(self.wk, "kernel_axes", None) != (None, None)
+            or getattr(self.weights_proj, "kernel_axes", None) != (None, None)
+            or getattr(self.wk, "bias", None) is not None
+            or getattr(self.weights_proj, "bias", None) is not None
+        ):
+            return False
+        w_k = self.wk.weight.value
+        w_p = self.weights_proj.weight.value
+        if (
+            not isinstance(w_k, jax.Array)
+            or not isinstance(w_p, jax.Array)
+            or isinstance(w_k, jax.ShapeDtypeStruct)
+            or isinstance(w_p, jax.ShapeDtypeStruct)
+            or w_k.dtype != w_p.dtype
+        ):
+            return False
+        fused = LinearBase(
+            input_size=int(w_k.shape[0]),
+            output_size=int(w_k.shape[1] + w_p.shape[1]),
+            use_bias=False,
+            kernel_axes=(None, None),
+            params_dtype=w_k.dtype,
+            mesh=self.mesh,
+            scope_name="wk_weights_proj",
+        )
+        fused.weight.value = jnp.concatenate([w_k, w_p], axis=1)
+        self.wk_weights_proj = nnx.data(fused) if hasattr(nnx, "data") else fused
+        if drop_originals:
+            self.wk = nnx.data(None) if hasattr(nnx, "data") else None
+            self.weights_proj = nnx.data(None) if hasattr(nnx, "data") else None
+        return True
+
+    def _project_key_and_weights(
+        self,
+        hidden_states: jax.Array,
+    ) -> tuple[jax.Array, jax.Array | None]:
+        if self.wk_weights_proj is not None:
+            kw_out, _ = self.wk_weights_proj(hidden_states)
+            return kw_out[:, : self.head_dim], kw_out[:, self.head_dim :]
+        key, _ = self.wk(hidden_states)
+        return key, None
+
+    @staticmethod
+    def _hadamard(x: jax.Array, h_matrix: jax.Array) -> jax.Array:
+        return jax.lax.dot_general(
+            x,
+            h_matrix,
+            (((x.ndim - 1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
 
     def project(
         self, hidden_states: jax.Array, qr: jax.Array, positions: jax.Array, rotary_emb: Any
@@ -160,7 +243,7 @@ class GlmDsaIndexer(nnx.Module):
         query, _ = self.wq_b(qr)
         query = query.reshape(-1, self.n_head, self.head_dim)
 
-        key, _ = self.wk(hidden_states)
+        key, weights = self._project_key_and_weights(hidden_states)
         key = self.k_norm(key)
 
         rope_dim = 64
@@ -176,64 +259,47 @@ class GlmDsaIndexer(nnx.Module):
             query = query.at[:, :, :rope_dim].set(q_rope)
             key = key.at[:, :rope_dim].set(k_rope.squeeze(1))
 
-        h_matrix = get_hadamard_matrix(128) * (128**-0.5)
-        query = jnp.einsum("thd,de->the", query, h_matrix)
-        key = jnp.einsum("td,de->te", key, h_matrix)
+        orig_dtype = query.dtype
+        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim), dtype=orig_dtype)
+        if key.dtype == orig_dtype and query.shape[0] == key.shape[0]:
+            qk_flat = jnp.concatenate((query, key[:, None, :]), axis=1).reshape(-1, self.head_dim)
+            qk_h = self._hadamard(qk_flat, h_matrix).astype(orig_dtype).reshape(
+                query.shape[0], self.n_head + 1, self.head_dim
+            )
+            query = qk_h[:, : self.n_head, :]
+            key = qk_h[:, self.n_head, :]
+        else:
+            query = self._hadamard(query, h_matrix).astype(orig_dtype)
+            key = self._hadamard(key.astype(orig_dtype), h_matrix).astype(key.dtype)
 
-        weights, _ = self.weights_proj(hidden_states)
+        if weights is None:
+            weights, _ = self.weights_proj(hidden_states)
         return query, key, weights
 
     def __call__(
         self, hidden_states: jax.Array, qr: jax.Array, positions: jax.Array, rotary_emb: Any
     ) -> jax.Array:
-        # 1. Project Query and Key
-        query, _ = self.wq_b(qr)
-        query = query.reshape(-1, self.n_head, self.head_dim)
-
-        key, _ = self.wk(hidden_states)
-        key = self.k_norm(key)
-
-        # Apply RoPE
-        rope_dim = 64
-        q_rope = query[:, :, :rope_dim]
-        k_rope = key[:, :rope_dim]
-        k_rope = k_rope[:, None, :]  # Add head dim for RoPE
-
-        q_rope, k_rope = rotary_emb(positions, q_rope, k_rope)
-        k_rope = k_rope.squeeze(1)  # Remove head dim
-
-        if _INDEXER_ROPE_CONCAT:
-            query = jnp.concatenate((q_rope, query[:, :, rope_dim:]), axis=-1)
-            key = jnp.concatenate((k_rope, key[:, rope_dim:]), axis=-1)
-        else:
-            query = query.at[:, :, :rope_dim].set(q_rope)
-            key = key.at[:, :rope_dim].set(k_rope)
-
-        # Apply Hadamard Transform
-        h_matrix = get_hadamard_matrix(128)
-        h_matrix = h_matrix * (128**-0.5)
-
-        query = jnp.einsum("thd,de->the", query, h_matrix)
-        key = jnp.einsum("td,de->te", key, h_matrix)
-
-        # 2. Compute Logits (simplified dense dot product)
+        query, key, weights = self.project(hidden_states, qr, positions, rotary_emb)
         key_replicated = jax.sharding.reshard(
             key, jax.sharding.NamedSharding(self.mesh, P(None, None))
         )
         logits = jnp.einsum("ijk,lk->ijl", query, key_replicated)
-
-        # 3. Apply weights_proj
-        weights, _ = self.weights_proj(hidden_states)
-
-        # Scale and apply weights
-        scaling = self.head_dim**-0.5
-        logits = logits * scaling * weights[:, :, None]
-
-        # 4. Top-K Selection (Top-1 for now to match dummy shape [T, n_head])
+        logits = logits * (self.head_dim**-0.5) * weights[:, :, None]
         _, topk_ids = jax.lax.top_k(logits, 1)
         topk_ids = topk_ids.squeeze(-1)
 
         return topk_ids
+
+
+def fuse_glm5_indexer_wk_weights(module: nnx.Module) -> int:
+    """Fuse standalone BF16 ``wk`` + ``weights_proj`` across all ``GlmDsaIndexer`` layers."""
+    fused = 0
+    for _, sub in module.iter_modules():
+        if isinstance(sub, GlmDsaIndexer) and sub.fuse_wk_weights_proj():
+            fused += 1
+    if fused:
+        logger.info("Fused %d GlmDsaIndexer standalone BF16 (wk + weights_proj) projections", fused)
+    return fused
 
 
 class Glm5Attention(nnx.Module):
@@ -1153,6 +1219,7 @@ class Glm5ForCausalLM(nnx.Module):
         )
         weight_mappings = self._create_glm5_weight_mappings(model_config)
         loader.load(weight_mappings)
+        fuse_glm5_indexer_wk_weights(self)
         prepad_replicated_quantized_linears(self)
 
         logger.info("Absorbed MLA weights and Fused MLP weights processed successfully!")
@@ -1612,6 +1679,7 @@ class GlmMoeDsaForCausalLMNextN(nnx.Module):
         # MLA absorption and fused-MLP packing run inside loader.load via the
         # modules' prepare_weight_loading hooks (#1716); no post-load pass.
         self.loader.load(mappings)
+        fuse_glm5_indexer_wk_weights(self)
         prepad_replicated_quantized_linears(self)
 
     def get_shared_weight_paths(self):
