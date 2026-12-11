@@ -730,6 +730,27 @@ def pallas_always_fits(num_rows: int, r_cap: int) -> bool:
     return int(num_rows) <= int(r_cap)
 
 
+def prepare_paged_write_runs(
+    loc: jax.Array,
+    *,
+    num_rows: int,
+    kv_packing: int,
+    page_size: int,
+    r_cap: int | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Precompute ``(table, n_ent, n_raw)`` once per step for ``paged_write_back``."""
+    Tp = -(-num_rows // kv_packing) * kv_packing
+    if Tp != loc.shape[0]:
+        loc = jnp.pad(loc.astype(jnp.int32), ((0, Tp - loc.shape[0]),), constant_values=-1)
+    else:
+        loc = loc.astype(jnp.int32)
+    if r_cap is None:
+        r_cap = default_run_capacity(Tp, page_size)
+    table, n_raw = _build_write_runs(loc, kv_packing=kv_packing, r_cap=r_cap)
+    n_ent = (3 * jnp.minimum(n_raw, r_cap)).reshape(1).astype(jnp.int32)
+    return table, n_ent, n_raw.reshape(1).astype(jnp.int32)
+
+
 def paged_write_back(
     cache,  # [Pn, ps//pk, pk, D] paged pool
     row,  # [T, D] new rows (already cache dtype / padded feature dim)
@@ -739,6 +760,7 @@ def paged_write_back(
     r_cap: int | None = None,
     interpret: bool = False,
     small_rows_scatter: bool = False,
+    precomputed_write_runs: tuple | None = None,
 ):
     """In-place paged self-write: ``cache[loc[t]] = row[t]`` for ``loc >= 0``.
 
@@ -776,9 +798,13 @@ def paged_write_back(
         )
     if r_cap is None:
         r_cap = default_run_capacity(Tp, ps)
-    table, n_raw = _build_write_runs(loc, kv_packing=pk, r_cap=r_cap)
+    if precomputed_write_runs is not None:
+        table, n_ent, n_raw_vec = precomputed_write_runs
+        n_raw = n_raw_vec[0]
+    else:
+        table, n_raw = _build_write_runs(loc, kv_packing=pk, r_cap=r_cap)
+        n_ent = (3 * jnp.minimum(n_raw, r_cap)).reshape(1).astype(jnp.int32)  # live table entries
     row_w = row.reshape(Tp // pk, pk, D)
-    n_ent = (3 * jnp.minimum(n_raw, r_cap)).reshape(1).astype(jnp.int32)  # live table entries
 
     def _pallas(cache, row_w, table, n_ent):
         return pl.pallas_call(
