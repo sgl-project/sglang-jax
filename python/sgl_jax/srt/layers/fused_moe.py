@@ -1,5 +1,7 @@
 """Fused Expert-Parallel MoE layer using Pallas kernel."""
 
+import os
+
 import jax
 from flax import nnx
 from jax import numpy as jnp
@@ -556,12 +558,445 @@ class FusedEPMoE(nnx.Module):
         return output
 
 
+_COUNTING_SORT_BLOCK = 512
+
+
+def _quantize_fp8_per_token(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    x_f32 = x.astype(jnp.float32)
+    amax = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
+    scale = jnp.maximum(amax / jnp.float32(448.0), jnp.float32(1e-12))
+    return (x_f32 / scale).astype(jnp.float8_e4m3fn), scale
+
+
+def _counting_sort_positions(
+    sort_keys: jax.Array, num_buckets: int
+) -> tuple[jax.Array | None, jax.Array | None]:
+    """MXU-accelerated stable counting sort: row -> sorted position + bucket counts."""
+    m = sort_keys.shape[0]
+    block = min(_COUNTING_SORT_BLOCK, m)
+    if m <= 0 or num_buckets > block:
+        return None, None
+    pad = (-m) % block
+    if pad:
+        sort_keys = jnp.pad(sort_keys, (0, pad), constant_values=num_buckets - 1)
+    onehot = jax.nn.one_hot(
+        sort_keys.reshape(-1, block), num_buckets, dtype=jnp.bfloat16
+    )
+    lower = jnp.concatenate(
+        [
+            jnp.ones((1, block), jnp.bfloat16),
+            jnp.tril(jnp.ones((block, block), jnp.bfloat16), -1),
+        ],
+        axis=0,
+    )
+    both = jnp.einsum("ij,bje->bie", lower, onehot, preferred_element_type=jnp.float32)
+    hist = both[:, 0, :]
+    rank = both[:, 1:, :]
+    upper_buckets = jnp.triu(jnp.ones((num_buckets, num_buckets), jnp.bfloat16), 1)
+    if hist.shape[0] == 1:
+        counts = hist[0]
+        base = jnp.einsum(
+            "e,ef->f",
+            counts,
+            upper_buckets,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )[None, :]
+    else:
+        counts = hist.sum(axis=0)
+        bucket_offset = jnp.einsum(
+            "e,ef->f",
+            counts,
+            upper_buckets,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        if hist.shape[0] <= _COUNTING_SORT_BLOCK:
+            lower_blocks = jnp.tril(
+                jnp.ones((hist.shape[0], hist.shape[0]), jnp.bfloat16), -1
+            )
+            block_offset = jnp.einsum(
+                "ab,be->ae",
+                lower_blocks,
+                hist,
+                precision=jax.lax.Precision.HIGHEST,
+                preferred_element_type=jnp.float32,
+            )
+        else:
+            block_offset = jnp.cumsum(hist, axis=0) - hist
+        base = block_offset + bucket_offset
+    pos = ((base[:, None, :] + rank) * onehot).sum(axis=2)
+    return pos.reshape(-1)[:m].astype(jnp.int32), counts.astype(jnp.int32)
+
+
 class FusedEPMoEV2(FusedEPMoE):
     """V2 fused EP-MoE layer using the Strix-style double-buffer kernel.
 
     Inherits weight init and quantization from FusedEPMoE. Overrides __call__
-    to dispatch to fused_ep_moe_v2 with v2-specific flags.
+    to dispatch to fused_ep_moe_v2 with v2-specific flags, with an optional
+    bulk-ICI + SparseCore ragged_gather_v2 / ragged_gather_reduce + gmm_v2
+    prefill fast path (SGL_MOE_PREFILL_BULK_MIN_TOKENS).
     """
+
+    def _pad_ep_tokens(
+        self,
+        hidden_states: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        *,
+        target_sharding: jax.sharding.Sharding | None = None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, int]:
+        orig_num_tokens = hidden_states.shape[0]
+        mesh_ep_size = self.mesh.shape["data"] * self.mesh.shape["tensor"]
+        if mesh_ep_size > 1 and orig_num_tokens % mesh_ep_size != 0:
+            pad_t = (
+                (orig_num_tokens + mesh_ep_size - 1) // mesh_ep_size
+            ) * mesh_ep_size - orig_num_tokens
+
+            def _pad(hs_in, tw_in, ti_in):
+                hs_p = jnp.pad(hs_in, ((0, pad_t), (0, 0)))
+                tw_p = jnp.pad(tw_in, ((0, pad_t), (0, 0)), constant_values=0.0)
+                ti_p = jnp.pad(ti_in, ((0, pad_t), (0, 0)), constant_values=-1)
+                if target_sharding is not None:
+                    return (
+                        jax.sharding.reshard(hs_p, target_sharding),
+                        jax.sharding.reshard(tw_p, target_sharding),
+                        jax.sharding.reshard(ti_p, target_sharding),
+                    )
+                return hs_p, tw_p, ti_p
+
+            if target_sharding is not None and getattr(self.mesh, "_any_axis_explicit", False):
+                hidden_states, topk_weights, topk_ids = jax.sharding.auto_axes(
+                    _pad,
+                    out_sharding=(target_sharding, target_sharding, target_sharding),
+                )(hidden_states, topk_weights, topk_ids)
+            else:
+                hidden_states, topk_weights, topk_ids = _pad(
+                    hidden_states, topk_weights, topk_ids
+                )
+        elif target_sharding is not None:
+            hidden_states = jax.sharding.reshard(hidden_states, target_sharding)
+            topk_weights = jax.sharding.reshard(topk_weights, target_sharding)
+            topk_ids = jax.sharding.reshard(topk_ids, target_sharding)
+        return hidden_states, topk_weights, topk_ids, orig_num_tokens
+
+    def _forward_prefill_bulk_ep_gmm(
+        self,
+        hidden_states: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        *,
+        w1_scale: jax.Array | None,
+        w2_scale: jax.Array | None,
+        w3_scale: jax.Array | None,
+        w1_shared: jax.Array | None,
+        w2_shared: jax.Array | None,
+        w3_shared: jax.Array | None,
+        w1_shared_scale: jax.Array | None,
+        w2_shared_scale: jax.Array | None,
+        w3_shared_scale: jax.Array | None,
+        enable_act_quant: bool,
+        swiglu_limit: float | None,
+        shared_swiglu_limit: float | None,
+    ) -> jax.Array:
+        """Bulk-ICI prefill EP-MoE fast path matching vllm-torchtpu's default path:
+        local W8A8 shared expert + ICI all_gather + SparseCore ragged_gather_v2 +
+        megablox gmm_v2 + SparseCore ragged_gather_reduce + ICI psum_scatter."""
+        from sgl_jax.srt.kernels.fused_moe.v2.kernel import activation_fn
+        from sgl_jax.srt.kernels.gmm.megablox_gmm_backend import gmm
+        from sgl_jax.srt.kernels.sparse_core.moe_permute import should_use_sparse_core
+
+        ep_axis = ("data", "tensor")
+        dp_size = int(self.mesh.shape["data"])
+        tp_size = int(self.mesh.shape["tensor"])
+        mesh_ep_size = dp_size * tp_size
+        top_k = self.num_experts_per_tok
+        num_experts = self.num_experts
+        act_fn_name = self.activation
+        act_q_dtype = self.activation_quantized_dtype if enable_act_quant else None
+
+        ep_tok_spec = P(ep_axis, None)
+        ep_w_spec = P(ep_axis, None, None)
+        ep_s_spec = P(ep_axis, None, None, None)
+        rep_2d_spec = P(None, None)
+        rep_2d_sharding = jax.sharding.NamedSharding(self.mesh, rep_2d_spec)
+
+        if w1_shared_scale is not None:
+            w1_shared_scale = jax.sharding.reshard(w1_shared_scale, rep_2d_sharding)
+        if w2_shared_scale is not None:
+            w2_shared_scale = jax.sharding.reshard(w2_shared_scale, rep_2d_sharding)
+        if w3_shared_scale is not None:
+            w3_shared_scale = jax.sharding.reshard(w3_shared_scale, rep_2d_sharding)
+
+        def _shard_fn(
+            hs_local,
+            tw_local,
+            ti_local,
+            w1_loc,
+            w2_loc,
+            w3_loc,
+            w1_s_loc,
+            w2_s_loc,
+            w3_s_loc,
+            w1_se,
+            w2_se,
+            w3_se,
+            w1_se_s,
+            w2_se_s,
+            w3_se_s,
+        ):
+            # 1. Local shared-expert MLP on [T_local, H] (zero collectives).
+            hs_fp8_cached: tuple[jax.Array, jax.Array] | None = None
+            shared_local = None
+            if w1_se is not None:
+                se_w_quant = w1_se_s is not None
+                if enable_act_quant and se_w_quant:
+                    hs_fp8_cached = _quantize_fp8_per_token(hs_local)
+                    hs_fp8, hs_sc = hs_fp8_cached
+                    gate_se = jnp.dot(
+                        hs_fp8, w1_se, preferred_element_type=jnp.float32
+                    ) * (hs_sc * w1_se_s)
+                    up_se = jnp.dot(
+                        hs_fp8, w3_se, preferred_element_type=jnp.float32
+                    ) * (hs_sc * w3_se_s)
+                    act_se = activation_fn(
+                        gate_se, up_se, act_fn_name, shared_swiglu_limit
+                    )
+                    act_fp8, act_sc = _quantize_fp8_per_token(act_se)
+                    shared_local = (
+                        jnp.dot(act_fp8, w2_se, preferred_element_type=jnp.float32)
+                        * (act_sc * w2_se_s)
+                    ).astype(hs_local.dtype)
+                else:
+                    w1_eff = (
+                        (w1_se.astype(jnp.float32) * w1_se_s).astype(hs_local.dtype)
+                        if se_w_quant
+                        else w1_se
+                    )
+                    w3_eff = (
+                        (w3_se.astype(jnp.float32) * w3_se_s).astype(hs_local.dtype)
+                        if se_w_quant
+                        else w3_se
+                    )
+                    w2_eff = (
+                        (w2_se.astype(jnp.float32) * w2_se_s).astype(hs_local.dtype)
+                        if se_w_quant
+                        else w2_se
+                    )
+                    gate_se = jnp.dot(hs_local, w1_eff, preferred_element_type=jnp.float32)
+                    up_se = jnp.dot(hs_local, w3_eff, preferred_element_type=jnp.float32)
+                    act_se = activation_fn(
+                        gate_se, up_se, act_fn_name, shared_swiglu_limit
+                    )
+                    shared_local = jnp.dot(
+                        act_se.astype(hs_local.dtype),
+                        w2_eff,
+                        preferred_element_type=jnp.float32,
+                    ).astype(hs_local.dtype)
+
+            # 2. Bulk XLA ICI ring all-gather across the EP mesh.
+            # Pre-quantize tokens to FP8 before all-gather when W8A8 is active to
+            # halve cross-host ICI volume (201 MiB vs 402 MiB at T=32768, H=6144).
+            if mesh_ep_size > 1:
+                my_ep = jax.lax.axis_index("data") * tp_size + jax.lax.axis_index("tensor")
+                if enable_act_quant and hs_local.dtype == jnp.bfloat16:
+                    hs_q_loc, hs_sc_loc = (
+                        hs_fp8_cached
+                        if hs_fp8_cached is not None
+                        else _quantize_fp8_per_token(hs_local)
+                    )
+                    hs_q_all = jax.lax.all_gather(hs_q_loc, axis_name=ep_axis, axis=0, tiled=True)
+                    hs_sc_all = jax.lax.all_gather(hs_sc_loc, axis_name=ep_axis, axis=0, tiled=True)
+                    hs_all = (hs_q_all.astype(jnp.float32) * hs_sc_all).astype(hs_local.dtype)
+                else:
+                    hs_all = jax.lax.all_gather(hs_local, axis_name=ep_axis, axis=0, tiled=True)
+                tw_all = jax.lax.all_gather(tw_local, axis_name=ep_axis, axis=0, tiled=True)
+                ti_all = jax.lax.all_gather(ti_local, axis_name=ep_axis, axis=0, tiled=True)
+            else:
+                my_ep = jnp.int32(0)
+                hs_all = hs_local
+                tw_all = tw_local
+                ti_all = ti_local
+
+            # 3. Local-bucket routing compaction (17 buckets: 0..local_num_experts-1 + sentinel).
+            # Remaps global expert IDs to local IDs, filters non-local and zero-weight padded
+            # slots into bucket `local_num_experts`, uses MXU _counting_sort_positions for
+            # zero-scatter argsort_revert_indices + group_sizes_local, and packs (sort_key,
+            # token_id) into one 32-bit unstable sort so only the valid local prefix [0, valid_count)
+            # is gathered and processed by fused gate+up+SiLU gmm_v2 (FusedWeightsRef).
+            local_num_experts = w1_loc.shape[0]
+            local_id = ti_all - my_ep * local_num_experts
+            valid_slot = (ti_all >= 0) & (ti_all < num_experts)
+            valid_local = (
+                valid_slot
+                & (local_id >= 0)
+                & (local_id < local_num_experts)
+                & (tw_all != 0)
+            )
+            safe_weights = jnp.where(valid_local, tw_all, 0.0)
+            safe_weights_flat = jnp.reshape(safe_weights, (-1,))
+            valid_local_flat = jnp.reshape(valid_local, (-1,))
+            sort_keys = jnp.where(
+                valid_local_flat, jnp.reshape(local_id, (-1,)), local_num_experts
+            ).astype(jnp.int32)
+
+            num_tokens_all = hs_all.shape[0]
+            total_routed = sort_keys.shape[0]
+            token_indices_flat = jnp.repeat(
+                jnp.arange(num_tokens_all, dtype=jnp.int32), top_k
+            )
+
+            inv_pos, bucket_counts = _counting_sort_positions(
+                sort_keys, local_num_experts + 1
+            )
+            token_bits = max(1, (num_tokens_all - 1).bit_length())
+            packable = (local_num_experts + 1).bit_length() + token_bits < 31
+
+            if inv_pos is not None and bucket_counts is not None:
+                group_sizes_local = bucket_counts[:local_num_experts]
+                if packable:
+                    packed = jax.lax.sort(
+                        jnp.left_shift(sort_keys, token_bits) | token_indices_flat,
+                        is_stable=False,
+                    )
+                    token_indices_sorted = jnp.bitwise_and(
+                        packed, (1 << token_bits) - 1
+                    )
+                else:
+                    sorted_pos = jnp.argsort(sort_keys, stable=True)
+                    token_indices_sorted = token_indices_flat[sorted_pos]
+            else:
+                sorted_pos = jnp.argsort(sort_keys, stable=True)
+                inv_pos = jnp.argsort(sorted_pos).astype(jnp.int32)
+                token_indices_sorted = token_indices_flat[sorted_pos]
+                group_sizes_local = jnp.bincount(
+                    sort_keys, length=local_num_experts + 1
+                )[:local_num_experts].astype(jnp.int32)
+
+            use_sc = (
+                mesh_ep_size > 1
+                and os.environ.get("SGL_MOE_PREFILL_SC_GATHER", "1") == "1"
+                and hs_local.dtype == jnp.bfloat16
+                and safe_weights.dtype in (jnp.float32, jnp.bfloat16)
+                and (total_routed % 16 == 0)
+                and should_use_sparse_core(total_routed, hs_all.shape[-1], hs_all.dtype)
+            )
+
+            zero_offset = jnp.array([0], dtype=jnp.int32)
+            valid_count = group_sizes_local.sum(dtype=jnp.int32)
+            if use_sc:
+                from sgl_jax.srt.kernels.sparse_core.ragged_gather_reduce_v2 import (
+                    ragged_gather_reduce,
+                )
+                from sgl_jax.srt.kernels.sparse_core.ragged_gather_v2 import (
+                    ragged_gather_v2,
+                )
+
+                lhs = ragged_gather_v2(
+                    hs_all,
+                    token_indices_sorted,
+                    zero_offset,
+                    valid_count[None],
+                )
+            else:
+                lhs = hs_all[token_indices_sorted]
+
+            gmm_kwargs = dict(
+                group_sizes=group_sizes_local,
+                preferred_element_type=hs_local.dtype,
+                group_offset=zero_offset,
+                maybe_quantize_lhs=enable_act_quant,
+                acc_dtype=jnp.float32,
+                activation_quantized_dtype=act_q_dtype,
+            )
+            inter = gmm(
+                lhs=lhs,
+                rhs=w1_loc,
+                rhs_scale=w1_s_loc,
+                rhs_up=w3_loc,
+                rhs_up_scale=w3_s_loc,
+                fuse_act=act_fn_name,
+                swiglu_limit=swiglu_limit,
+                zero_initialize=False,
+                **gmm_kwargs,
+            )
+            down_out = gmm(
+                lhs=inter,
+                rhs=w2_loc,
+                rhs_scale=w2_s_loc,
+                zero_initialize=not use_sc,
+                **gmm_kwargs,
+            )
+
+            if use_sc:
+                routed_all = ragged_gather_reduce(
+                    down_out,
+                    inv_pos,
+                    safe_weights_flat,
+                    valid_local_flat,
+                    top_k,
+                ).astype(hs_local.dtype)
+            else:
+                unsorted = jnp.where(
+                    valid_local_flat[:, None],
+                    jnp.take(down_out, indices=inv_pos, axis=0),
+                    0,
+                )
+                routed_all = jnp.einsum(
+                    "tkh,tk->th",
+                    unsorted.reshape(num_tokens_all, top_k, -1).astype(jnp.float32),
+                    safe_weights.astype(jnp.float32),
+                ).astype(hs_local.dtype)
+
+            if mesh_ep_size > 1:
+                routed_local = jax.lax.psum_scatter(
+                    routed_all, axis_name=ep_axis, scatter_dimension=0, tiled=True
+                )
+            else:
+                routed_local = routed_all
+
+            return routed_local + shared_local if shared_local is not None else routed_local
+
+        in_specs = (
+            ep_tok_spec,
+            ep_tok_spec,
+            ep_tok_spec,
+            ep_w_spec,
+            ep_w_spec,
+            ep_w_spec,
+            ep_s_spec if w1_scale is not None else None,
+            ep_s_spec if w2_scale is not None else None,
+            ep_s_spec if w3_scale is not None else None,
+            rep_2d_spec if w1_shared is not None else None,
+            rep_2d_spec if w2_shared is not None else None,
+            rep_2d_spec if w3_shared is not None else None,
+            rep_2d_spec if w1_shared_scale is not None else None,
+            rep_2d_spec if w2_shared_scale is not None else None,
+            rep_2d_spec if w3_shared_scale is not None else None,
+        )
+        return jax.shard_map(
+            _shard_fn,
+            mesh=self.mesh,
+            in_specs=in_specs,
+            out_specs=ep_tok_spec,
+            check_vma=False,
+        )(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            self.w1.value,
+            self.w2.value,
+            self.w3.value,
+            w1_scale,
+            w2_scale,
+            w3_scale,
+            w1_shared,
+            w2_shared,
+            w3_shared,
+            w1_shared_scale,
+            w2_shared_scale,
+            w3_shared_scale,
+        )
 
     def __call__(
         self,
@@ -578,8 +1013,15 @@ class FusedEPMoEV2(FusedEPMoE):
         from sgl_jax.srt.kernels.fused_moe.v2.tuned_block_configs import (
             get_tuned_fused_moe_v2_block_config,
         )
+        from sgl_jax.srt.kernels.gmm.megablox_gmm_kernel.gmm_v2 import (
+            is_supported_by_gmm_v2,
+        )
 
         assert hidden_states.ndim == 2
+        kernel_sharding = jax.sharding.NamedSharding(self.mesh, P(("data", "tensor"), None))
+        hidden_states, topk_weights, topk_ids, orig_num_tokens = self._pad_ep_tokens(
+            hidden_states, topk_weights, topk_ids, target_sharding=kernel_sharding
+        )
 
         w1_scale = self.w1_scale.value if self.w1_scale is not None else None
         w3_scale = self.w3_scale.value if self.w3_scale is not None else None
@@ -614,66 +1056,98 @@ class FusedEPMoEV2(FusedEPMoE):
             else ("per_channel" if quant_block_k is None else "blockwise")
         )
 
-        if block_config is None:
-            block_config = get_tuned_fused_moe_v2_block_config(
-                num_tokens=hidden_states.shape[0],
-                num_experts=self.num_experts,
-                top_k=self.num_experts_per_tok,
-                hidden_size=self.hidden_size,
-                intermediate_size=self.intermediate_dim,
-                dtype=hidden_states.dtype,
-                weight_dtype=self.w1.value.dtype,
-                ep_size=self.ep_size,
-                use_shared_expert=self.w1_shared is not None,
-                use_grouped_topk=self.use_grouped_topk,
-                enable_act_quant=enable_act_quant,
-                quant_mode=quant_mode,
-            )
-
-        direct_scaled_dot = w1_scale is not None
-        kernel_sharding = jax.sharding.NamedSharding(self.mesh, P(("data", "tensor"), None))
-        hidden_states = jax.sharding.reshard(hidden_states, kernel_sharding)
-        topk_weights = jax.sharding.reshard(topk_weights, kernel_sharding)
-        topk_ids = jax.sharding.reshard(topk_ids, kernel_sharding)
-
-        output = fused_ep_moe_v2(
-            self.mesh,
-            hidden_states,
-            self.w1.value,
-            self.w2.value,
-            self.w3.value,
-            topk_weights,
-            topk_ids,
-            self.num_experts_per_tok,
-            act_fn=self.activation,
-            swiglu_limit=swiglu_limit,
-            shared_swiglu_limit=shared_swiglu_limit,
-            block_config=block_config,
-            quant_block_k=quant_block_k,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            w3_scale=w3_scale,
-            w1_shared=w1_shared_val,
-            w2_shared=w2_shared_val,
-            w3_shared=w3_shared_val,
-            w1_shared_scale=w1_shared_scale,
-            w2_shared_scale=w2_shared_scale,
-            w3_shared_scale=w3_shared_scale,
-            enable_act_quant=enable_act_quant,
-            direct_scaled_dot=direct_scaled_dot,
-            dp_axis_name="data",
-            tp_axis_name="tensor",
+        prefill_bulk_min_tokens = int(os.environ.get("SGL_MOE_PREFILL_BULK_MIN_TOKENS", "0"))
+        use_bulk_prefill_gmm = (
+            prefill_bulk_min_tokens > 0
+            and hidden_states.shape[0] >= prefill_bulk_min_tokens
+            and block_config is None
+            and not is_int4_dtype(self.w1.value.dtype)
+            and is_supported_by_gmm_v2(w1_scale, maybe_quantize_lhs=enable_act_quant)
         )
+
+        if use_bulk_prefill_gmm:
+            output = self._forward_prefill_bulk_ep_gmm(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                w3_scale=w3_scale,
+                w1_shared=w1_shared_val,
+                w2_shared=w2_shared_val,
+                w3_shared=w3_shared_val,
+                w1_shared_scale=w1_shared_scale,
+                w2_shared_scale=w2_shared_scale,
+                w3_shared_scale=w3_shared_scale,
+                enable_act_quant=enable_act_quant,
+                swiglu_limit=swiglu_limit,
+                shared_swiglu_limit=shared_swiglu_limit,
+            )
+        else:
+            if block_config is None:
+                block_config = get_tuned_fused_moe_v2_block_config(
+                    num_tokens=hidden_states.shape[0],
+                    num_experts=self.num_experts,
+                    top_k=self.num_experts_per_tok,
+                    hidden_size=self.hidden_size,
+                    intermediate_size=self.intermediate_dim,
+                    dtype=hidden_states.dtype,
+                    weight_dtype=self.w1.value.dtype,
+                    ep_size=self.ep_size,
+                    use_shared_expert=self.w1_shared is not None,
+                    use_grouped_topk=self.use_grouped_topk,
+                    enable_act_quant=enable_act_quant,
+                    quant_mode=quant_mode,
+                )
+
+            direct_scaled_dot = w1_scale is not None
+            output = fused_ep_moe_v2(
+                self.mesh,
+                hidden_states,
+                self.w1.value,
+                self.w2.value,
+                self.w3.value,
+                topk_weights,
+                topk_ids,
+                self.num_experts_per_tok,
+                act_fn=self.activation,
+                swiglu_limit=swiglu_limit,
+                shared_swiglu_limit=shared_swiglu_limit,
+                block_config=block_config,
+                quant_block_k=quant_block_k,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                w3_scale=w3_scale,
+                w1_shared=w1_shared_val,
+                w2_shared=w2_shared_val,
+                w3_shared=w3_shared_val,
+                w1_shared_scale=w1_shared_scale,
+                w2_shared_scale=w2_shared_scale,
+                w3_shared_scale=w3_shared_scale,
+                enable_act_quant=enable_act_quant,
+                direct_scaled_dot=direct_scaled_dot,
+                dp_axis_name="data",
+                tp_axis_name="tensor",
+            )
 
         # Reshard the MoE output to the caller-requested layout. Under sequence
         # parallelism out_sharding carries the SP-aware reduce_sharding
         # (('data','tensor') on the scatter dim); without it we fall back to the
         # plain DP layout P('data', None). b79f9951 dropped this arg and hardcoded
         # the DP layout, which silently broke SP for MoE layers — restored here.
-        if out_sharding is not None:
-            output = jax.sharding.reshard(output, out_sharding)
+        target_sharding = (
+            out_sharding
+            if out_sharding is not None
+            else jax.sharding.NamedSharding(self.mesh, P("data", None))
+        )
+        if orig_num_tokens != output.shape[0]:
+            if getattr(self.mesh, "_any_axis_explicit", False):
+                output = jax.sharding.auto_axes(
+                    lambda out: jax.sharding.reshard(out[:orig_num_tokens], target_sharding),
+                    out_sharding=target_sharding,
+                )(output)
+            else:
+                output = jax.sharding.reshard(output[:orig_num_tokens], target_sharding)
         else:
-            output = jax.sharding.reshard(
-                output, jax.sharding.NamedSharding(self.mesh, P("data", None))
-            )
+            output = jax.sharding.reshard(output, target_sharding)
         return output
