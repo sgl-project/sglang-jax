@@ -360,6 +360,12 @@ suites = {
             env={"JAX_PLATFORMS": "cpu", "JAX_NUM_CPU_DEVICES": "2"},
         ),
         TestFile(
+            "python/sgl_jax/test/layers/test_rotary_embedding.py",
+            0.2,
+            runner="pytest",
+            env={"JAX_PLATFORMS": "cpu", "JAX_NUM_CPU_DEVICES": "2"},
+        ),
+        TestFile(
             "python/sgl_jax/test/test_embedding_pool.py",
             0.1,
             runner="pytest",
@@ -465,6 +471,12 @@ suites = {
             3,
             runner="pytest",
             env={"JAX_PLATFORMS": "cpu", "JAX_NUM_CPU_DEVICES": "4"},
+        ),
+        TestFile(
+            "python/sgl_jax/test/models/test_qwen3_fused_qkv.py",
+            1,
+            runner="pytest",
+            env={"JAX_PLATFORMS": "cpu", "JAX_NUM_CPU_DEVICES": "8"},
         ),
         TestFile("python/sgl_jax/test/test_transformers_compat.py", 2, runner="pytest"),
         TestFile(
