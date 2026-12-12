@@ -196,6 +196,69 @@ class MergedColumnParallelLinear(LinearBase):
             scope_name=scope_name,
         )
 
+    @classmethod
+    def shard_local_merged_column_dot(
+        cls,
+        x: jax.Array,
+        weights: Sequence[jax.Array],
+        output_sizes: Sequence[int],
+        mesh: jax.sharding.Mesh,
+        *,
+        preferred_element_type: jnp.dtype = jnp.float32,
+        out_dtype: jnp.dtype | None = None,
+    ) -> list[jax.Array]:
+        """Execute a merged column-parallel dot_general without cross-shard all-to-all.
+
+        Concatenating column-sharded 2D weights ``P(None, "tensor")`` along
+        ``axis=-1`` concatenates along the sharded TP axis, causing GSPMD to
+        emit cross-shard ``all-to-all`` and ``collective-permute`` collectives
+        when ``x.shape[0] < tp_size`` (e.g., ``M=1`` decode). By reshaping each
+        weight to 3D ``[K, tp_size, N_i // tp_size]`` with ``P(None, "tensor",
+        None)``,
+        concatenating along the local minor axis ``-1``, and splitting the 3D output
+        ``P(..., "tensor", None)`` per shard before restoring the global layout,
+        both the weight merge and output split execute strictly shard-locally.
+        """
+        tp_size = cls._mesh_tp_size(mesh)
+        in_features = x.shape[-1]
+        out_2d_sharding = NamedSharding(
+            mesh,
+            P("data", *([None] * (x.ndim - 2)), "tensor"),
+        )
+
+        shard_local = tp_size > 1 and all(sz % tp_size == 0 for sz in output_sizes)
+        if shard_local:
+            weight_3d_sharding = NamedSharding(mesh, P(None, "tensor", None))
+            w_3d_parts = [
+                w.reshape(
+                    in_features,
+                    tp_size,
+                    sz // tp_size,
+                    out_sharding=weight_3d_sharding,
+                )
+                for w, sz in zip(weights, output_sizes)
+            ]
+            w_merged = jnp.concatenate(w_3d_parts, axis=-1).reshape(
+                in_features,
+                sum(output_sizes),
+                out_sharding=NamedSharding(mesh, P(None, "tensor")),
+            )
+        else:
+            w_merged = jnp.concatenate(list(weights), axis=-1)
+
+        merged_out = lax.dot_general(
+            x,
+            w_merged,
+            (((x.ndim - 1,), (0,)), ((), ())),
+            preferred_element_type=preferred_element_type,
+            out_sharding=out_2d_sharding,
+        )
+        if out_dtype is not None:
+            merged_out = merged_out.astype(out_dtype)
+        if shard_local:
+            return split_merged_output(merged_out, output_sizes, mesh)
+        return list(jnp.split(merged_out, np.cumsum(output_sizes)[:-1], axis=-1))
+
 
 # The merged layout helpers take the component sizes rather than the layer:
 # quantization replaces a MergedColumnParallelLinear with a QuantizedLinear.

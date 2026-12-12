@@ -44,10 +44,13 @@ def create_qwen3_weight_mappings(
     *,
     lm_head: ParallelLMHead | None = None,
 ) -> dict:
+    embed_sharding = (
+        ("tensor", None) if getattr(config, "tie_word_embeddings", False) else (None, None)
+    )
     mappings = {
         f"{source_prefix}.embed_tokens.weight": WeightSpec(
             target_path=f"{target_prefix}.embed_tokens.embedding",
-            sharding=("tensor", None),
+            sharding=embed_sharding,
             transpose=False,
         ),
         f"{source_prefix}.norm.weight": WeightSpec(
