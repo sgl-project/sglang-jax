@@ -276,6 +276,8 @@ suites = {
         TestFile("python/sgl_jax/test/test_flashattention_gqa.py", 11, runner="pytest"),
         TestFile("python/sgl_jax/test/test_flashattention_misc.py", 7, runner="pytest"),
         TestFile("python/sgl_jax/test/test_rpa_v3_kv_writeback.py", 1, runner="pytest"),
+        TestFile("python/sgl_jax/test/test_rpa_v3_flags.py", 3, runner="pytest"),
+        TestFile("python/sgl_jax/test/test_rpa_v3_page_coalescing.py", 3, runner="pytest"),
         TestFile("python/sgl_jax/test/test_mla_attention.py", 2.5),
         TestFile("test/srt/kernels/hca/test_backend.py", 15, runner="pytest"),
         TestFile("python/sgl_jax/test/test_moe_topk.py", 0.3),
@@ -466,6 +468,12 @@ suites = {
             runner="pytest",
             env={"JAX_PLATFORMS": "cpu", "JAX_NUM_CPU_DEVICES": "4"},
         ),
+        TestFile(
+            "python/sgl_jax/test/test_flashattention_rpa_stage_flags.py",
+            0.1,
+            runner="pytest",
+            env={"JAX_PLATFORMS": "cpu"},
+        ),
         TestFile("python/sgl_jax/test/test_transformers_compat.py", 2, runner="pytest"),
         TestFile(
             "python/sgl_jax/test/kernels/test_gdn_fused_chunk_parallel_provenance.py",
@@ -513,6 +521,7 @@ suites = {
         TestFile("python/sgl_jax/test/mem_cache/test_unified_swa_component.py", 1),
         TestFile("python/sgl_jax/test/mem_cache/test_unified_radix_tree_flag.py", 1),
         TestFile("python/sgl_jax/test/mem_cache/test_paged_allocator_multi_dp.py", 1),
+        TestFile("python/sgl_jax/test/mem_cache/test_token_allocator.py", 0.1),
         TestFile(
             "python/sgl_jax/test/mem_cache/test_deepseek_v4_pool.py",
             1,
