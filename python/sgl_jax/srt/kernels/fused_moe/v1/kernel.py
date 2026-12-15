@@ -3873,15 +3873,26 @@ def fused_ep_moe(
         * max(bd1_per_pack, bd2_per_pack)
         * jnp.dtype(t_dtype).itemsize
     )
+    assert block_config.bts is not None
+    # 3D b_acc_vmem `(2, a2a_max_tokens, bf)` and the 2D token/result caches
+    # `(t_packing, a2a_max_tokens, bd_per_pack)` place `a2a_max_tokens` on the
+    # TPU VMEM sublane dimension (`T(8, 128)`). Mosaic requires dynamic slices
+    # and vector stores along that dimension (`tile_start = i * bts`,
+    # `btc_id * btc`) to be 8-row aligned, so fall back to the 4D untiled
+    # accumulator layout when `bts` or `btc` is not a multiple of 8 (e.g.
+    # small-batch decode with `bt = bts = 2` or `4`).
+    use_vmem_2d_relayout = (
+        vmem_2d_tile_relayout and block_config.bts % 8 == 0 and block_config.btc % 8 == 0
+    )
     use_x_2d_cache = (
-        vmem_2d_tile_relayout
+        use_vmem_2d_relayout
         and num_bd1 == 1
         and num_bf > 1
         and not disable_dynamic_ffn1
         and vmem_2d_cache_bytes <= 8 * 1024 * 1024
     )
     use_res_2d_cache = (
-        vmem_2d_tile_relayout
+        use_vmem_2d_relayout
         and num_bd2 == 1
         and num_bf > 1
         and not disable_dynamic_ffn2
@@ -3970,7 +3981,7 @@ def fused_ep_moe(
         b2_scratch,  # b_b2_x2_vmem
         (
             pltpu.VMEM((2, a2a_max_tokens, block_config.bf), jnp.float32)
-            if vmem_2d_tile_relayout
+            if use_vmem_2d_relayout
             else pltpu.VMEM((2, a2a_max_tokens, 1, block_config.bf), jnp.float32)
         ),  # b_acc_vmem
         pltpu.VMEM((2, block_config.bts, t_packing, bd1_per_pack), t_dtype),  # b_stage_x2_vmem
@@ -4059,7 +4070,7 @@ def fused_ep_moe(
                 disable_all_reduce_metadata=disable_all_reduce_metadata,
                 disable_sync_barrier=disable_sync_barrier,
                 use_jax_allreduce_metadata=use_jax_allreduce_metadata,
-                vmem_2d_tile_relayout=vmem_2d_tile_relayout,
+                vmem_2d_tile_relayout=use_vmem_2d_relayout,
                 vmem_packed_sublane_transpose=vmem_packed_sublane_transpose,
                 quant_block_k=quant_block_k,
                 bt=bt,

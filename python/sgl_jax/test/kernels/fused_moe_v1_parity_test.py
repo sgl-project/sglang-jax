@@ -363,6 +363,34 @@ class FusedMoEV1ParityTest(jtu.JaxTestCase):
             relayout=True,
             sublane=True,
         ),
+        # 5. Small-batch decode (bt=bts=btc=2 < 8 -> 2D/3D VMEM relayout auto-falls back to 4D)
+        dict(
+            num_tokens=16,
+            num_experts=128,
+            top_k=8,
+            hidden_size=2048,
+            inter_size=768,
+            bf=768,
+            bd1=2048,
+            bd2=2048,
+            has_shared=False,
+            relayout=True,
+            sublane=True,
+        ),
+        # 6. Small-batch decode (bt=bts=btc=4 < 8 -> 2D/3D VMEM relayout auto-falls back to 4D)
+        dict(
+            num_tokens=32,
+            num_experts=64,
+            top_k=8,
+            hidden_size=1024,
+            inter_size=1024,
+            bf=512,
+            bd1=1024,
+            bd2=1024,
+            has_shared=False,
+            relayout=True,
+            sublane=True,
+        ),
     )
     def test_tpu_aot_compile_variants(
         self,
