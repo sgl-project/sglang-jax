@@ -187,20 +187,13 @@ def _grouped_topk_kernel(
                 if k < topk - 1:
                     cur = jnp.where(e_iota == idx_i, _I32_MIN, cur)
 
-            logits = logits_ref[...].astype(jnp.float32).T if topk_group >= n_group else logits
             row_iota = jnp.broadcast_to(
                 jax.lax.broadcasted_iota(jnp.int32, (topk, 1), 0), (topk, bt)
             )
-            for k in range(topk):
-                idx_i = idx_i_list[k]
-                wval = jnp.sum(jnp.where(e_iota == idx_i, logits, 0.0), axis=0, keepdims=True)
-                if k == 0:
-                    ids_out = jnp.broadcast_to(idx_i, (topk, bt))
-                    w_out = jnp.broadcast_to(wval.astype(jnp.float32), (topk, bt))
-                else:
-                    write = row_iota == k
-                    ids_out = jnp.where(write, idx_i, ids_out)
-                    w_out = jnp.where(write, wval.astype(jnp.float32), w_out)
+            ids_out = jnp.broadcast_to(idx_i_list[0], (topk, bt))
+            for k in range(1, topk):
+                ids_out = jnp.where(row_iota == k, idx_i_list[k], ids_out)
+            idx_gather_list = idx_i_list
         else:
             e_iota_f = jnp.broadcast_to(e_iota_1d.astype(jnp.float32), (E, bt))
             e_bound_f = float(E)
@@ -224,48 +217,51 @@ def _grouped_topk_kernel(
             for k in range(1, topk):
                 ids_f_out = jnp.where(row_iota_f == float(k), idx_f_list[k], ids_f_out)
             ids_out = ids_f_out.astype(jnp.int32)
+            idx_gather_list = [idx_f.astype(jnp.int32) for idx_f in idx_f_list]
 
-            if E % 128 == 0 and bt % 128 == 0 and topk <= 128 and topk % 8 == 0:
-                if topk < 128:
-                    pad_zeros = jax.lax.full((128 - topk, bt), jnp.int32(0))
-                    ids_128 = jax.lax.concatenate([ids_out, pad_zeros], dimension=0)
-                else:
-                    ids_128 = ids_out
-                ids_t_128 = ids_128.T
-                idx_low7 = jax.lax.expand_dims(ids_t_128 & jnp.int32(127), (2,))
-                chunk_id = ids_t_128 >> jnp.int32(7)
-                dnums = jax.lax.GatherDimensionNumbers(
-                    offset_dims=(),
-                    collapsed_slice_dims=(1,),
-                    start_index_map=(1,),
-                    operand_batching_dims=(0,),
-                    start_indices_batching_dims=(0,),
-                )
-                for c in range(E // 128):
-                    val_c = jax.lax.gather(
-                        logits_ref[:, c * 128 : (c + 1) * 128].astype(jnp.float32),
-                        idx_low7,
-                        dimension_numbers=dnums,
-                        slice_sizes=(1, 1),
-                        mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
-                    )
-                    if c == 0:
-                        w_t_128 = val_c
-                    else:
-                        w_t_128 = jnp.where(chunk_id == c, val_c, w_t_128)
-                # Canonicalize -0.0 -> +0.0 and mask sentinel id E (NaN rows) to 0.0 to match main.
-                w_t_128 = jnp.where((ids_t_128 < E) & (w_t_128 != 0.0), w_t_128, jnp.float32(0.0))
-                w_out = w_t_128.T[:topk, :]
+        if E % 128 == 0 and bt % 128 == 0 and topk <= 128 and topk % 8 == 0:
+            if topk < 128:
+                pad_zeros = jax.lax.full((128 - topk, bt), jnp.int32(0))
+                ids_128 = jax.lax.concatenate([ids_out, pad_zeros], dimension=0)
             else:
-                logits = logits_ref[...].astype(jnp.float32).T if topk_group >= n_group else logits
+                ids_128 = ids_out
+            ids_t_128 = ids_128.T
+            idx_low7 = jax.lax.expand_dims(ids_t_128 & jnp.int32(127), (2,))
+            chunk_id = ids_t_128 >> jnp.int32(7)
+            dnums = jax.lax.GatherDimensionNumbers(
+                offset_dims=(),
+                collapsed_slice_dims=(1,),
+                start_index_map=(1,),
+                operand_batching_dims=(0,),
+                start_indices_batching_dims=(0,),
+            )
+            for c in range(E // 128):
+                val_c = jax.lax.gather(
+                    logits_ref[:, c * 128 : (c + 1) * 128].astype(jnp.float32),
+                    idx_low7,
+                    dimension_numbers=dnums,
+                    slice_sizes=(1, 1),
+                    mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
+                )
+                if c == 0:
+                    w_t_128 = val_c
+                else:
+                    w_t_128 = jnp.where(chunk_id == c, val_c, w_t_128)
+            # Canonicalize -0.0 -> +0.0 and mask sentinel id E (NaN rows) to 0.0 to match main.
+            w_t_128 = jnp.where((ids_t_128 < E) & (w_t_128 != 0.0), w_t_128, jnp.float32(0.0))
+            w_out = w_t_128.T[:topk, :]
+        else:
+            logits = logits_ref[...].astype(jnp.float32).T if topk_group >= n_group else logits
+            if not packed:
                 e_iota = jnp.broadcast_to(e_iota_1d, (E, bt))
-                for k in range(topk):
-                    idx_i = idx_f_list[k].astype(jnp.int32)
-                    wval = jnp.sum(jnp.where(e_iota == idx_i, logits, 0.0), axis=0, keepdims=True)
-                    if k == 0:
-                        w_out = jnp.broadcast_to(wval.astype(jnp.float32), (topk, bt))
-                    else:
-                        w_out = jnp.where(row_iota_f == float(k), wval.astype(jnp.float32), w_out)
+            for k in range(topk):
+                idx_i = idx_gather_list[k]
+                wval = jnp.sum(jnp.where(e_iota == idx_i, logits, 0.0), axis=0, keepdims=True)
+                if k == 0:
+                    w_out = jnp.broadcast_to(wval.astype(jnp.float32), (topk, bt))
+                else:
+                    write = (row_iota == k) if packed else (row_iota_f == float(k))
+                    w_out = jnp.where(write, wval.astype(jnp.float32), w_out)
 
     ids_ref[...] = ids_out  # [topk, BT]
     w_ref[...] = w_out
@@ -315,7 +311,7 @@ def grouped_topk_pallas(
     bias = correction_bias.astype(jnp.float32)
 
     if block_tokens == "auto":
-        auto_cap = 512 if (not packed and e * topk > 4096) else SAFE_AUTO_BT
+        auto_cap = 512 if e * topk > 4096 else SAFE_AUTO_BT
         bt = _largest_safe_divisor(bs, cap=auto_cap, align=128) or bs
         if bt > SAFE_AUTO_BT:
             logger.warning(
