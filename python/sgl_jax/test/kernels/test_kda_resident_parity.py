@@ -185,15 +185,22 @@ def _run_naive_reference(
 
 
 # Per-position tolerances as (max_rel, mean_rel), relative to the RMS per-position norm
-# of the reference.  Against the FP32 naive recurrence and Mega KDA the resident kernel
-# measures o max_rel <= 2e-3 / mean_rel <= 3e-5 and state max_rel <= 2e-5.  The
-# incumbent four-stage kernel keeps bf16 intermediates, so resident vs. incumbent
-# measures o max_rel <= 1.3e-2 / mean_rel <= 3.2e-3 and state max_rel <= 3.3e-3 /
-# mean_rel <= 2.4e-3.  Scaling the inter-chunk output term by 0.9 (a 4-8% error)
-# measures o max_rel >= 3.6e-2 and mean_rel >= 9e-3 in every multi-chunk or
-# initial-state case below, against every reference.
+# of the reference.  For unbounded gates (``lower_bound=None``), the kernel uses
+# ``Precision.HIGHEST`` (FP32 MXU), so resident vs. FP32 naive / Mega KDA measures
+# o max_rel <= 2e-3 / mean_rel <= 3e-5 and state max_rel <= 2e-5.  For bounded gates
+# (``lower_bound is not None``), the kernel uses ``Precision.DEFAULT`` (1-pass BF16 MXU
+# on TPU, matching Mega KDA), so resident vs. FP32 naive / Mega KDA measures
+# o max_rel <= 1.1e-2 / mean_rel <= 4.7e-3 and state max_rel <= 5.6e-3 /
+# mean_rel <= 3.7e-3 on TPU hardware.  The incumbent four-stage kernel keeps bf16
+# intermediates, so resident vs. incumbent measures o max_rel <= 1.3e-2 /
+# mean_rel <= 4.4e-3 and state max_rel <= 4.7e-3 / mean_rel <= 3.1e-3.  Scaling the
+# inter-chunk output term by 0.9 (a 4-8% error) measures o max_rel >= 3.6e-2 and
+# mean_rel >= 9e-3 in every multi-chunk or initial-state case below, against every
+# reference.
 O_TOL = (1e-2, 2e-3)
 STATE_TOL = (2e-3, 1e-3)
+O_TOL_BOUNDED = (2.5e-2, 8e-3)
+STATE_TOL_BOUNDED = (1.5e-2, 8e-3)
 O_TOL_INCUMBENT = (3e-2, 6e-3)
 STATE_TOL_INCUMBENT = (1e-2, 6e-3)
 
@@ -239,9 +246,13 @@ def _assert_per_position_close(
     label: str,
     reduce_axes: int = 1,
     tol: tuple[float, float] | None = None,
+    lower_bound: float | None = None,
 ):
     if tol is None:
-        tol = O_TOL if reduce_axes == 1 else STATE_TOL
+        if lower_bound is not None:
+            tol = O_TOL_BOUNDED if reduce_axes == 1 else STATE_TOL_BOUNDED
+        else:
+            tol = O_TOL if reduce_axes == 1 else STATE_TOL
     max_rel, mean_rel = tol
     actual_np = np.asarray(actual, dtype=np.float32)
     assert np.isfinite(actual_np).all(), f"{label}: non-finite values"
@@ -333,7 +344,9 @@ def test_resident_matches_incumbent_and_naive_per_position(
     _assert_per_position_close(
         res_out, inc_out, label="o resident vs incumbent", tol=O_TOL_INCUMBENT
     )
-    _assert_per_position_close(res_out, naive_out, label="o resident vs naive")
+    _assert_per_position_close(
+        res_out, naive_out, label="o resident vs naive", lower_bound=lower_bound
+    )
     _assert_per_position_close(
         res_state,
         inc_state,
@@ -342,7 +355,11 @@ def test_resident_matches_incumbent_and_naive_per_position(
         tol=STATE_TOL_INCUMBENT,
     )
     _assert_per_position_close(
-        res_state, naive_state, label="state resident vs naive", reduce_axes=2
+        res_state,
+        naive_state,
+        label="state resident vs naive",
+        reduce_axes=2,
+        lower_bound=lower_bound,
     )
 
 
@@ -395,12 +412,30 @@ def test_resident_matches_mega_per_position(
 
     logical_t = case["logical_t"]
     _assert_per_position_close(
-        res_out[:, :logical_t], mega_out[:, :logical_t], label="o resident vs mega"
+        res_out[:, :logical_t],
+        mega_out[:, :logical_t],
+        label="o resident vs mega",
+        lower_bound=lower_bound,
     )
-    _assert_per_position_close(res_out[:, :logical_t], naive_out, label="o resident vs naive")
-    _assert_per_position_close(res_state, mega_state, label="state resident vs mega", reduce_axes=2)
     _assert_per_position_close(
-        res_state, naive_state, label="state resident vs naive", reduce_axes=2
+        res_out[:, :logical_t],
+        naive_out,
+        label="o resident vs naive",
+        lower_bound=lower_bound,
+    )
+    _assert_per_position_close(
+        res_state,
+        mega_state,
+        label="state resident vs mega",
+        reduce_axes=2,
+        lower_bound=lower_bound,
+    )
+    _assert_per_position_close(
+        res_state,
+        naive_state,
+        label="state resident vs naive",
+        reduce_axes=2,
+        lower_bound=lower_bound,
     )
 
 
@@ -495,6 +530,7 @@ def test_per_position_accuracy_vs_incumbent_and_naive(
             r_slice,
             n_slice,
             label=f"window[{t_start}:{t_end}] resident vs naive (max_ulp={int(ulp_vs_naive.max())})",
+            lower_bound=lower_bound,
         )
         _assert_per_position_close(
             r_slice,
@@ -502,11 +538,22 @@ def test_per_position_accuracy_vs_incumbent_and_naive(
             label=f"window[{t_start}:{t_end}] resident vs incumbent",
             tol=O_TOL_INCUMBENT,
         )
-        assert (
-            float(np.mean(ulp_vs_naive <= 1)) >= 0.98
-        ), f"window[{t_start}:{t_end}]: <98% of elements within 1 BF16 ULP of FP32 naive"
+        if lower_bound is None:
+            assert (
+                float(np.mean(ulp_vs_naive <= 1)) >= 0.98
+            ), f"window[{t_start}:{t_end}]: <98% of elements within 1 BF16 ULP of FP32 naive"
+        else:
+            assert (
+                float(np.mean(ulp_vs_naive <= 4)) >= 0.85
+            ), f"window[{t_start}:{t_end}]: <85% of elements within 4 BF16 ULPs of FP32 naive"
 
-    _assert_per_position_close(res_state, naive_state, label="final_state vs naive", reduce_axes=2)
+    _assert_per_position_close(
+        res_state,
+        naive_state,
+        label="final_state vs naive",
+        reduce_axes=2,
+        lower_bound=lower_bound,
+    )
     _assert_per_position_close(
         res_state,
         inc_state,
@@ -637,13 +684,17 @@ def test_padded_single_seq_random_tail_matches_naive(
 
     assert res_out.shape == (1, 128, 2, v_dim)
     _assert_per_position_close(
-        res_out[:, :logical_t], naive_out, label=f"o padded K={k_dim} V={v_dim} vs naive"
+        res_out[:, :logical_t],
+        naive_out,
+        label=f"o padded K={k_dim} V={v_dim} vs naive",
+        lower_bound=lower_bound,
     )
     _assert_per_position_close(
         res_state,
         naive_state,
         label=f"state padded K={k_dim} V={v_dim} vs naive",
         reduce_axes=2,
+        lower_bound=lower_bound,
     )
 
 
@@ -677,7 +728,7 @@ def test_zero_length_segments_and_single_chunk_state_elision():
         use_qk_l2norm_in_kernel=True,
     )
     assert res_ht is None
-    _assert_per_position_close(res_o, naive_o, label="o elided-state vs naive")
+    _assert_per_position_close(res_o, naive_o, label="o elided-state vs naive", lower_bound=-5.0)
 
     # 2. Packed varlen with a zero-length segment: lengths = (0, 32, 32)
     case_zero_seg = _make_inputs((0, 32, 32), 4, seed=3102)
@@ -712,9 +763,15 @@ def test_zero_length_segments_and_single_chunk_state_elision():
         rtol=1e-6,
         atol=1e-6,
     )
-    _assert_per_position_close(res_o2, naive_o2, label="o zero-length varlen vs naive")
     _assert_per_position_close(
-        res_ht2, naive_ht2, label="state zero-length varlen vs naive", reduce_axes=2
+        res_o2, naive_o2, label="o zero-length varlen vs naive", lower_bound=-5.0
+    )
+    _assert_per_position_close(
+        res_ht2,
+        naive_ht2,
+        label="state zero-length varlen vs naive",
+        reduce_axes=2,
+        lower_bound=-5.0,
     )
 
 
@@ -837,11 +894,12 @@ def test_selection_switch_contract_and_defaults():
 
 
 @pytest.mark.parametrize(
-    ("topo_name", "chips_bounds", "heads", "tokens", "lower_bound"),
+    ("topo_name", "chips_bounds", "heads", "tokens", "lower_bound", "k_dim", "v_dim"),
     [
-        ("v6e:1x1", (1, 1, 1), 8, 64, -5.0),
-        ("tpu7x:2x2x1", (2, 2, 1), 32, 128, -5.0),
-        ("tpu7x:2x2x1", (2, 2, 1), 32, 128, None),
+        ("v6e:1x1", (1, 1, 1), 8, 64, -5.0, 128, 128),
+        ("v6e:1x1", (1, 1, 1), 2, 128, -5.0, 64, 64),
+        ("tpu7x:2x2x1", (2, 2, 1), 32, 128, -5.0, 128, 128),
+        ("tpu7x:2x2x1", (2, 2, 1), 32, 128, None, 128, 128),
     ],
 )
 def test_resident_tpu_aot_compile_v6e_and_v7x(
@@ -851,6 +909,8 @@ def test_resident_tpu_aot_compile_v6e_and_v7x(
     heads: int,
     tokens: int,
     lower_bound: float | None,
+    k_dim: int,
+    v_dim: int,
 ):
     """AOT-compile the resident pipeline for v6e and v7x (including H=32 VMEM cap).
 
@@ -886,13 +946,14 @@ def test_resident_tpu_aot_compile_v6e_and_v7x(
     monkeypatch.setenv("PALLAS_INTERPRET", "0")
 
     mesh = jax.sharding.Mesh(np.asarray(devices[:1]), ("data",))
-    q_spec = jax.ShapeDtypeStruct((1, tokens, heads, K), jnp.bfloat16)
-    v_spec = jax.ShapeDtypeStruct((1, tokens, heads, V), jnp.bfloat16)
+    q_spec = jax.ShapeDtypeStruct((1, tokens, heads, k_dim), jnp.bfloat16)
+    v_spec = jax.ShapeDtypeStruct((1, tokens, heads, v_dim), jnp.bfloat16)
     b_spec = jax.ShapeDtypeStruct((1, tokens, heads), jnp.bfloat16)
     a_spec = jax.ShapeDtypeStruct((heads,), jnp.float32)
-    db_spec = jax.ShapeDtypeStruct((heads, K), jnp.float32)
-    h0_spec = jax.ShapeDtypeStruct((1, heads, K, V), jnp.float32)
+    db_spec = jax.ShapeDtypeStruct((heads, k_dim), jnp.float32)
+    h0_spec = jax.ShapeDtypeStruct((1, heads, k_dim, v_dim), jnp.float32)
     cu_spec = jax.ShapeDtypeStruct((2,), jnp.int32)
+    scale = k_dim**-0.5
 
     def _fn(q, k, v, g, b, al, db, h0, cu):
         return resident_pipeline_kda_fwd(
@@ -901,7 +962,7 @@ def test_resident_tpu_aot_compile_v6e_and_v7x(
             v,
             g,
             b,
-            SCALE,
+            scale,
             h0,
             True,
             cu,
@@ -1025,9 +1086,13 @@ def test_fallback_kernel_varlen_multi_sequence_parity():
         use_qk_l2norm_in_kernel=True,
     )
     jax.block_until_ready((res_o, res_state, naive_o, naive_state))
-    _assert_per_position_close(res_o, naive_o, label="fallback varlen o vs naive")
+    _assert_per_position_close(res_o, naive_o, label="fallback varlen o vs naive", lower_bound=-5.0)
     _assert_per_position_close(
-        res_state, naive_state, label="fallback varlen state vs naive", reduce_axes=2
+        res_state,
+        naive_state,
+        label="fallback varlen state vs naive",
+        reduce_axes=2,
+        lower_bound=-5.0,
     )
 
 

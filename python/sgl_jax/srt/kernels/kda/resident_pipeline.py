@@ -871,13 +871,23 @@ def _resident_pipeline_kernel(
 
             if HAS_PARTIAL_CHUNKS:
                 chunk_start = bos + (idx_nb * GROUP + i_chunk) * BT
-                valid_mask = ((chunk_start + idx_bt) < valid_eos)[:, None]
-                q = jnp.where(valid_mask, q, 0.0)
-                k = jnp.where(valid_mask, k, 0.0)
-                v = jnp.where(valid_mask, v, 0.0)
+                valid_k = (
+                    chunk_start + jax.lax.broadcasted_iota(jnp.int32, (BT, K), 0)
+                ) < valid_eos
+                valid_v = (
+                    valid_k
+                    if V == K
+                    else (chunk_start + jax.lax.broadcasted_iota(jnp.int32, (BT, V), 0)) < valid_eos
+                )
+                valid_b = (
+                    chunk_start + jax.lax.broadcasted_iota(jnp.int32, (BT, 1), 0)
+                ) < valid_eos
+                q = jnp.where(valid_k, q, 0.0)
+                k = jnp.where(valid_k, k, 0.0)
+                v = jnp.where(valid_v, v, 0.0)
                 if NEED_CUMSUM or USE_GATE_IN_KERNEL:
-                    g_act = jnp.where(valid_mask, g_act, 0.0)
-                beta = jnp.where(valid_mask, beta, 0.0)
+                    g_act = jnp.where(valid_k, g_act, 0.0)
+                beta = jnp.where(valid_b, beta, 0.0)
 
             if NEED_CUMSUM or USE_GATE_IN_KERNEL:
                 for d in range(num_cumsum_steps):
