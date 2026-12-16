@@ -104,6 +104,7 @@ resp = client.chat.completions.create(
     temperature=0.7,
     top_p=0.8,
     max_tokens=512,
+    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
 )
 print(resp.choices[0].message.content)
 ```
