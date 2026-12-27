@@ -217,6 +217,6 @@ PYTHONPATH=/tmp/sglang-jax/python python -m sgl_jax.bench_serving \
 ## Additional Resources
 
 - [DeepSeek-V3 model card](https://huggingface.co/deepseek-ai/DeepSeek-V3)
-- [SGLang DeepSeek V3 guide](https://docs.sglang.io/docs/basic_usage/deepseek_v3)
+- [SGLang DeepSeek V3 guide](https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V3)
 - [Launch flags reference](../../base/launch-flags-reference.md)
 - [Cross-recipe troubleshooting](../../deployment/troubleshooting.md) — cross-recipe generic issues.
